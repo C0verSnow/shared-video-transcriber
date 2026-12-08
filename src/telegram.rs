@@ -57,7 +57,12 @@ pub fn deliver() -> Result<()> {
         let trimmed = summary.trim();
         if !trimmed.is_empty() {
             if trimmed.chars().count() <= 3500 {
-                message(&client, &token, &chat, &format!("【大白话整理】\n{trimmed}"))?;
+                message(
+                    &client,
+                    &token,
+                    &chat,
+                    &format!("【大白话整理】\n{trimmed}"),
+                )?;
             } else {
                 send_document(&client, &token, &chat, &summary_path)?;
                 message(

@@ -43,7 +43,11 @@ const FIND_INPUT_JS: &str = r#"(() => {
 })()"#;
 
 pub fn build_plain_language_prompt(title: &str, source_type: &str, transcript: &str) -> String {
-    let trimmed: String = transcript.trim().chars().take(MAX_TRANSCRIPT_CHARS).collect();
+    let trimmed: String = transcript
+        .trim()
+        .chars()
+        .take(MAX_TRANSCRIPT_CHARS)
+        .collect();
     let origin = if source_type == "ocr" {
         "画面字幕 OCR 识别"
     } else {

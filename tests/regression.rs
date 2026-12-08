@@ -323,7 +323,10 @@ fn ocr_suppresses_repeated_chapter_header_across_frames() {
     ];
     let transcript = build_transcript(&frames, 1.0, "src", "title", "zh").unwrap();
     assert_eq!(transcript.segments.len(), 2);
-    assert_eq!(transcript.segments[0].text, "第一幕·认知博弈 先搞清楚一件事");
+    assert_eq!(
+        transcript.segments[0].text,
+        "第一幕·认知博弈 先搞清楚一件事"
+    );
     assert_eq!(transcript.segments[1].text, "面试官不是裁判");
 }
 
