@@ -8,9 +8,13 @@
 
 - [1796692445] 遇到的问题：GitHub Actions 宿主机 `runner`（uid 1001）创建的 `/tmp/video-ocr-data` 直接挂载为 `/data`，容器内 `transcriber`（uid 1000）启动时调用 `private_dir` 执行 `chmod 0700 /data` 触发 `Operation not permitted (os error 1)`；通用解决步骤：把宿主机 `chmod 777` 目录挂载到父路径（如 `/work-data`），将 `VIDEO_DATA_DIR` 指向其下由容器用户新建的子目录（如 `/work-data/state`），验证产物时同样用容器用户读取，避免跨 UID 权限冲突。
 
+## 问题3及解决模板：whisper.cpp 在纯静音音轨上产生中文幻觉导致无法触发 OCR 兜底
+
+- [1796692857] 遇到的问题：无声硬字幕视频包含一条静音 AAC 音轨时，`whisper-cli`（`ggml-tiny.bin` + `-l zh`）在纯静音上幻觉输出正常中文句子，使 `auto` 模式误判有有效人声而未切换 OCR；通用解决步骤：在调用 Whisper 之前先流式扫描 FFmpeg 提取出的 16-bit PCM WAV 峰值振幅，若全段低于静音阈值（peak < 128，约 -48 dBFS）直接跳过 Whisper 并返回无有效人声错误，从而稳定触发画面字幕 OCR 兜底。
+
 ## 想做：
 
-- [1796692445] 等远端 CI 的 Rust、webhook、Docker（含无声硬字幕视频 OCR 端到端测试）全部绿灯后合并 PR #5 并关闭 Issue #4。
+- [1796692857] 等远端 CI 的 Rust、webhook、Docker（含无声硬字幕视频 OCR 端到端测试）全部绿灯后合并 PR #5 并关闭 Issue #4。
 
 ## 做完：
 
@@ -21,7 +25,8 @@
 - [1796691477] 更新 `src/media.rs`、`src/config.rs`、`src/main.rs`、`src/telegram.rs`、`src/lib.rs`，实现无有效人声（含纯 BGM/音乐标记）自动切换 OCR 兜底、CLI `--mode auto|audio|ocr`、`result.json` 的 `source_type` 字段及 Telegram 来源提示。
 - [1796691477] 更新 `Dockerfile` 集成带 SHA256 校验的 `nbocr` v0.2.3 二进制，更新 `.github/workflows/tests.yml` 增加无声硬字幕视频 OCR 端到端 CI 验证，并补充 `tests/regression.rs`、`README.md` 与 `docs/DESIGN.md`。
 - [1796691996] 推送分支并创建 PR #5，根据首轮 CI 日志修正 `src/media.rs` 与 `src/ocr.rs` 的 2 处 `rustfmt` 折行格式并重新整理四象限任务清单；Rust 与 webhook 检查已全部通过。
-- [1796692445] 排查 Docker 端到端测试 `Operation not permitted (os error 1)` 报错，定位为宿主机目录挂载到 `/data` 导致容器内 `transcriber` 无法对跨 UID 目录执行 `chmod 0700`，改为挂载 `/work-data` 并设置 `VIDEO_DATA_DIR=/work-data/state`。
+- [1796692445] 修复 Docker 端到端测试跨 UID 挂载 `/data` 导致的 `Operation not permitted` 问题，改为挂载 `/work-data` 并设置 `VIDEO_DATA_DIR=/work-data/state`。
+- [1796692857] 根据 Docker 端到端测试日志定位到 `whisper-cli` 在纯静音音轨上幻觉输出中文句子，在 `src/media.rs` 新增 `is_silent_pcm_wav` 静音前置检测并补充 `tests/regression.rs` 单元测试。
 
 ## 没做：
 
@@ -30,4 +35,4 @@
 
 ## 在做：
 
-- [1796692445] 提交并推送 CI 挂载路径修复，等待 PR #5 全部远端 CI 检查通过。
+- [1796692857] 提交静音前置检测修复并推送，等待 PR #5 全部远端 CI 检查通过。
