@@ -22,7 +22,7 @@ use std::{
 const DEFAULT_FPS: f64 = 1.0;
 const DEFAULT_MAX_FRAMES: usize = 600;
 const MIN_CONFIDENCE: f32 = 0.55;
-const STATIC_FRAME_RATIO: f64 = 0.50;
+const STATIC_FRAME_RATIO: f64 = 0.60;
 const STATIC_MIN_FRAMES: usize = 5;
 const MERGE_SIMILARITY: f64 = 0.80;
 const REGION_REPEAT_DX: i32 = 96;

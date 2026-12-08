@@ -16,6 +16,7 @@ use std::{
 };
 
 const DOUBAO_URL: &str = "https://www.doubao.com/chat/";
+const PROMPT_PREFIX: &str = "请把下面这段短视频";
 const MAX_TRANSCRIPT_CHARS: usize = 12_000;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(40);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(150);
@@ -54,7 +55,7 @@ pub fn build_plain_language_prompt(title: &str, source_type: &str, transcript: &
         "语音识别"
     };
     format!(
-        "请把下面这段短视频{origin}文字稿整理成「大白话精华版」。\n\
+        "{PROMPT_PREFIX}{origin}文字稿整理成「大白话精华版」。\n\
         视频标题：{title}\n\
         要求：\n\
         1. 去掉重复的画面标题、导航栏、水印、错乱碎片，以及点赞收藏评论区等结尾口水话。\n\
@@ -98,10 +99,7 @@ fn ask_doubao(config: &Config, profile_dir: &Path, prompt: &str) -> Result<Strin
     wait_doubao_ready(&mut browser)?;
 
     let previous_count = read_answers(&mut browser)?.len();
-    focus_chat_input(&mut browser)?;
-    browser
-        .cdp
-        .call("Input.insertText", json!({ "text": prompt }))?;
+    insert_prompt(&mut browser, prompt)?;
     thread::sleep(Duration::from_millis(600));
     click_send(&mut browser)?;
 
@@ -129,6 +127,7 @@ fn wait_doubao_ready(browser: &mut Browser) -> Result<()> {
             }
             if auth && input {
                 thread::sleep(Duration::from_secs(1));
+                eprintln!("豆包页面已就绪，登录态有效");
                 return Ok(());
             }
         }
@@ -140,54 +139,89 @@ fn wait_doubao_ready(browser: &mut Browser) -> Result<()> {
     bail!("豆包页面加载超时或输入框不可用")
 }
 
-fn focus_chat_input(browser: &mut Browser) -> Result<()> {
+fn insert_prompt(browser: &mut Browser, prompt: &str) -> Result<()> {
+    let rect_js = format!(
+        "(() => {{\
+            const el = {FIND_INPUT_JS};\
+            if (!el) return null;\
+            el.scrollIntoView({{ block: 'center' }});\
+            const r = el.getBoundingClientRect();\
+            return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName }};\
+        }})()"
+    );
+    let rect = eval_value(browser, &rect_js)?;
+    let Some(x) = rect["x"].as_f64() else {
+        bail!("未找到豆包聊天输入框");
+    };
+    let y = rect["y"].as_f64().unwrap_or(0.0);
+    let tag = rect["tag"].as_str().unwrap_or("UNKNOWN").to_owned();
+
+    cdp_click(browser, x, y)?;
+    thread::sleep(Duration::from_millis(200));
+    browser
+        .cdp
+        .call("Input.insertText", json!({ "text": prompt }))?;
+    thread::sleep(Duration::from_millis(400));
+
+    let mut len = read_input_len(browser)?;
+    if len == 0 {
+        let prompt_json = serde_json::to_string(prompt)?;
+        let fallback_js = format!(
+            "(() => {{\
+                const el = {FIND_INPUT_JS};\
+                if (!el) return 0;\
+                const text = {prompt_json};\
+                el.focus();\
+                if (el.tagName === 'TEXTAREA') {{\
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;\
+                    setter.call(el, text);\
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));\
+                    return el.value.trim().length;\
+                }}\
+                const dt = new DataTransfer();\
+                dt.setData('text/plain', text);\
+                el.dispatchEvent(new ClipboardEvent('paste', {{ clipboardData: dt, bubbles: true, cancelable: true }}));\
+                return (el.innerText || '').trim().length;\
+            }})()"
+        );
+        len = eval_value(browser, &fallback_js)?.as_u64().unwrap_or(0);
+    }
+    eprintln!("豆包输入框已填入（tag={tag}, chars={len}）");
+    if len == 0 {
+        bail!("豆包输入框写入失败");
+    }
+    Ok(())
+}
+
+fn read_input_len(browser: &mut Browser) -> Result<u64> {
     let js = format!(
         "(() => {{\
             const el = {FIND_INPUT_JS};\
-            if (!el) return false;\
-            el.scrollIntoView({{ block: 'center' }});\
-            el.click();\
-            el.focus();\
-            if (el.tagName === 'TEXTAREA') {{\
-                el.select();\
-            }} else {{\
-                const range = document.createRange();\
-                range.selectNodeContents(el);\
-                const sel = window.getSelection();\
-                sel.removeAllRanges();\
-                sel.addRange(range);\
-            }}\
-            return true;\
+            if (!el) return 0;\
+            const v = el.tagName === 'TEXTAREA' ? (el.value || '') : (el.innerText || '');\
+            return v.trim().length;\
         }})()"
     );
-    let ok = eval_value(browser, &js)?.as_bool().unwrap_or(false);
-    if !ok {
-        bail!("未找到豆包聊天输入框");
-    }
-    browser.cdp.call(
-        "Input.dispatchKeyEvent",
-        json!({ "type": "keyDown", "key": "Backspace", "code": "Backspace" }),
-    )?;
-    browser.cdp.call(
-        "Input.dispatchKeyEvent",
-        json!({ "type": "keyUp", "key": "Backspace", "code": "Backspace" }),
-    )?;
-    Ok(())
+    Ok(eval_value(browser, &js)?.as_u64().unwrap_or(0))
 }
 
 fn click_send(browser: &mut Browser) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let js = r#"(() => {
         const btn = document.querySelector('[data-testid="chat_input_send_button"]');
-        if (!btn) return 'missing';
+        if (!btn) return { state: 'missing' };
         const disabled = btn.disabled || btn.getAttribute('aria-disabled') === 'true';
-        if (disabled) return 'disabled';
-        btn.click();
-        return 'clicked';
+        if (disabled) return { state: 'disabled' };
+        const r = btn.getBoundingClientRect();
+        return { state: 'ready', x: r.left + r.width / 2, y: r.top + r.height / 2 };
     })()"#;
     while Instant::now() < deadline {
         if let Ok(val) = eval_value(browser, js) {
-            if val.as_str() == Some("clicked") {
+            if val["state"].as_str() == Some("ready") {
+                let x = val["x"].as_f64().unwrap_or(0.0);
+                let y = val["y"].as_f64().unwrap_or(0.0);
+                cdp_click(browser, x, y)?;
+                eprintln!("豆包已点击发送按钮");
                 return Ok(());
             }
         }
@@ -201,6 +235,19 @@ fn click_send(browser: &mut Browser) -> Result<()> {
         "Input.dispatchKeyEvent",
         json!({ "type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13 }),
     )?;
+    eprintln!("豆包已通过 Enter 发送");
+    Ok(())
+}
+
+fn cdp_click(browser: &mut Browser, x: f64, y: f64) -> Result<()> {
+    browser.cdp.call(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+    )?;
+    browser.cdp.call(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+    )?;
     Ok(())
 }
 
@@ -213,6 +260,7 @@ fn read_answers(browser: &mut Browser) -> Result<Vec<String>> {
             items
                 .iter()
                 .filter_map(|item| item.as_str().map(str::to_owned))
+                .filter(|text| !text.starts_with(PROMPT_PREFIX))
                 .collect()
         })
         .unwrap_or_default();
@@ -227,14 +275,17 @@ fn wait_for_answer(browser: &mut Browser, previous_count: usize) -> Result<Strin
     }))()"#;
     let mut last_text = String::new();
     let mut stable_since = Instant::now();
+    let mut last_count = previous_count;
+    let mut last_busy = false;
 
     while Instant::now() < deadline {
         let status = eval_value(browser, status_js).unwrap_or_else(|_| json!({}));
         if status["failed"].as_bool().unwrap_or(false) {
             bail!("豆包发送失败，请检查网络出口或页面验证");
         }
-        let busy = status["busy"].as_bool().unwrap_or(false);
+        last_busy = status["busy"].as_bool().unwrap_or(false);
         let answers = read_answers(browser).unwrap_or_default();
+        last_count = answers.len();
         if answers.len() > previous_count {
             let current = answers.last().cloned().unwrap_or_default();
             if current != last_text {
@@ -242,7 +293,7 @@ fn wait_for_answer(browser: &mut Browser, previous_count: usize) -> Result<Strin
                 stable_since = Instant::now();
             }
             if !last_text.is_empty()
-                && !busy
+                && !last_busy
                 && stable_since.elapsed() >= Duration::from_secs(STABLE_SECONDS)
             {
                 return Ok(last_text);
@@ -253,6 +304,7 @@ fn wait_for_answer(browser: &mut Browser, previous_count: usize) -> Result<Strin
     if !last_text.is_empty() {
         return Ok(last_text);
     }
+    eprintln!("豆包等待超时：previous={previous_count}, answers={last_count}, busy={last_busy}");
     bail!("豆包未在时限内返回整理结果")
 }
 
