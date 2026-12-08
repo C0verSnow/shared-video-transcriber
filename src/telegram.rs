@@ -47,23 +47,46 @@ pub fn deliver() -> Result<()> {
         bail!("没有完成文字稿，已通知 Telegram");
     }
     for filename in ["transcript.txt", "transcript.srt", "result.json"] {
-        let form = multipart::Form::new()
-            .text("chat_id", chat.clone())
-            .file("document", directory.join(filename))
-            .context("文字稿文件读取失败")?;
-        let value: Value = client
-            .post(format!("https://api.telegram.org/bot{token}/sendDocument"))
-            .multipart(form)
-            .send()
-            .map_err(|_| anyhow::anyhow!("Telegram 文件发送失败"))?
-            .json()
-            .map_err(|_| anyhow::anyhow!("Telegram 文件发送响应异常"))?;
-        if value["ok"] != true {
-            bail!("Telegram 拒绝文件发送");
+        send_document(&client, &token, &chat, &directory.join(filename))?;
+    }
+    let notice = completion_message(&directory.join("result.json"));
+    message(&client, &token, &chat, notice)?;
+    let summary_path = directory.join("summary.md");
+    if summary_path.is_file() {
+        let summary = fs::read_to_string(&summary_path).unwrap_or_default();
+        let trimmed = summary.trim();
+        if !trimmed.is_empty() {
+            if trimmed.chars().count() <= 3500 {
+                message(&client, &token, &chat, &format!("【大白话整理】\n{trimmed}"))?;
+            } else {
+                send_document(&client, &token, &chat, &summary_path)?;
+                message(
+                    &client,
+                    &token,
+                    &chat,
+                    "大白话整理版较长，已作为 summary.md 附件发送。",
+                )?;
+            }
         }
     }
-    let summary = completion_message(&directory.join("result.json"));
-    message(&client, &token, &chat, summary)?;
+    Ok(())
+}
+
+fn send_document(client: &Client, token: &str, chat: &str, path: &std::path::Path) -> Result<()> {
+    let form = multipart::Form::new()
+        .text("chat_id", chat.to_owned())
+        .file("document", path)
+        .context("文字稿文件读取失败")?;
+    let value: Value = client
+        .post(format!("https://api.telegram.org/bot{token}/sendDocument"))
+        .multipart(form)
+        .send()
+        .map_err(|_| anyhow::anyhow!("Telegram 文件发送失败"))?
+        .json()
+        .map_err(|_| anyhow::anyhow!("Telegram 文件发送响应异常"))?;
+    if value["ok"] != true {
+        bail!("Telegram 拒绝文件发送");
+    }
     Ok(())
 }
 

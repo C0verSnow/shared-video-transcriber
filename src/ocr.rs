@@ -22,10 +22,11 @@ use std::{
 const DEFAULT_FPS: f64 = 1.0;
 const DEFAULT_MAX_FRAMES: usize = 600;
 const MIN_CONFIDENCE: f32 = 0.55;
-const STATIC_FRAME_RATIO: f64 = 0.80;
+const STATIC_FRAME_RATIO: f64 = 0.50;
 const STATIC_MIN_FRAMES: usize = 5;
 const MERGE_SIMILARITY: f64 = 0.80;
-const POSITION_BUCKET: i32 = 32;
+const REGION_REPEAT_DX: i32 = 96;
+const REGION_REPEAT_DY: i32 = 64;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OcrFrameOutput {
@@ -221,10 +222,12 @@ pub fn build_transcript(
     indexed.sort_by_key(|(idx, _)| *idx);
 
     let total_frames = indexed.len();
-    let static_keys = find_static_overlays(&indexed, total_frames);
+    let static_texts = find_static_overlays(&indexed, total_frames);
 
     let mut merged: Vec<MergedCue> = Vec::new();
     let max_gap = (1.0 / fps) + 0.01;
+    let mut prev_frame_idx: Option<usize> = None;
+    let mut prev_regions: Vec<TrackedRegion> = Vec::new();
 
     for (frame_idx, frame) in indexed {
         let regions: Vec<&OcrRegion> = frame
@@ -233,19 +236,40 @@ pub fn build_transcript(
             .filter(|region| region.confidence >= MIN_CONFIDENCE)
             .filter(|region| {
                 let norm = normalize_text(&region.text);
-                !norm.is_empty() && !static_keys.contains(&overlay_key(region, &norm))
+                !norm.is_empty() && !static_texts.contains(&norm)
             })
             .collect();
         if regions.is_empty() {
             continue;
         }
-        let (text, avg_conf) = assemble_frame_text(&regions);
+        let start = (frame_idx.saturating_sub(1)) as f64 / fps;
+        let end = frame_idx as f64 / fps;
+        let contiguous = prev_frame_idx.is_some_and(|prev| frame_idx.saturating_sub(prev) <= 2);
+        let novel: Vec<&OcrRegion> = if contiguous {
+            regions
+                .iter()
+                .copied()
+                .filter(|region| !matches_tracked(region, &prev_regions))
+                .collect()
+        } else {
+            regions.clone()
+        };
+        prev_regions = regions.iter().map(|r| track_region(r)).collect();
+        prev_frame_idx = Some(frame_idx);
+
+        if novel.is_empty() {
+            if let Some(last) = merged.last_mut() {
+                if start - last.end <= max_gap {
+                    last.end = end;
+                }
+            }
+            continue;
+        }
+        let (text, avg_conf) = assemble_frame_text(&novel);
         let norm = normalize_text(&text);
         if norm.is_empty() {
             continue;
         }
-        let start = (frame_idx.saturating_sub(1)) as f64 / fps;
-        let end = frame_idx as f64 / fps;
 
         if let Some(last) = merged.last_mut() {
             if start - last.end <= max_gap && texts_similar(&last.norm, &norm) {
@@ -322,24 +346,37 @@ struct MergedCue {
     confidence: f32,
 }
 
-type OverlayKey = (String, i32, i32);
+struct TrackedRegion {
+    norm: String,
+    cx: i32,
+    cy: i32,
+}
 
-fn overlay_key(region: &OcrRegion, norm: &str) -> OverlayKey {
-    (
-        norm.to_owned(),
-        region.bbox.x.div_euclid(POSITION_BUCKET),
-        region.bbox.y.div_euclid(POSITION_BUCKET),
-    )
+fn track_region(region: &OcrRegion) -> TrackedRegion {
+    TrackedRegion {
+        norm: normalize_text(&region.text),
+        cx: region.bbox.x + (region.bbox.width as i32) / 2,
+        cy: region.bbox.y + (region.bbox.height as i32) / 2,
+    }
+}
+
+fn matches_tracked(region: &OcrRegion, previous: &[TrackedRegion]) -> bool {
+    let current = track_region(region);
+    previous.iter().any(|prev| {
+        (current.cx - prev.cx).abs() <= REGION_REPEAT_DX
+            && (current.cy - prev.cy).abs() <= REGION_REPEAT_DY
+            && texts_similar(&current.norm, &prev.norm)
+    })
 }
 
 fn find_static_overlays(
     indexed: &[(usize, &OcrFrameOutput)],
     total_frames: usize,
-) -> HashSet<OverlayKey> {
+) -> HashSet<String> {
     if total_frames < STATIC_MIN_FRAMES {
         return HashSet::new();
     }
-    let mut counts: HashMap<OverlayKey, usize> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for (_, frame) in indexed {
         let mut seen_in_frame = HashSet::new();
         for region in &frame.results {
@@ -350,14 +387,14 @@ fn find_static_overlays(
             if norm.is_empty() {
                 continue;
             }
-            seen_in_frame.insert(overlay_key(region, &norm));
+            seen_in_frame.insert(norm);
         }
         for key in seen_in_frame {
             *counts.entry(key).or_insert(0) += 1;
         }
     }
     let threshold = (total_frames as f64 * STATIC_FRAME_RATIO).ceil() as usize;
-    let candidates: HashSet<OverlayKey> = counts
+    let candidates: HashSet<String> = counts
         .iter()
         .filter(|(_, count)| **count >= threshold)
         .map(|(key, _)| key.clone())

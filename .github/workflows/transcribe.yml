@@ -52,6 +52,7 @@ jobs:
           bash scripts/install-infisical.sh
           node scripts/ci-secrets.mjs
           INFISICAL_SECRET_PATH="$INFISICAL_SECRET_PATH/webhook" node scripts/ci-secrets.mjs
+          INFISICAL_SECRET_PATH="/learnwords/github-actions" node scripts/ci-secrets.mjs || true
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         id: image
@@ -72,6 +73,9 @@ jobs:
           if [ ! -s /tmp/video-models/ggml-small.bin ]; then
             docker run --rm -v /tmp/video-models:/models shared-video-transcriber:job model small
           fi
+      - name: Restore Doubao browser profile (read-only) before switching exit node
+        continue-on-error: true
+        run: node scripts/restore-doubao-profile.mjs
       - uses: tailscale/github-action@v4
         id: tailscale
         with:
@@ -97,6 +101,18 @@ jobs:
             -e R2_ENDPOINT -e R2_BUCKET -e R2_ACCESS_KEY_ID -e R2_SECRET_ACCESS_KEY \
             -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e VIDEO_INPUT -e VIDEO_RESULT_DIR \
             -e NETWORK_MODE -e TAILSCALE_EXIT_NODE shared-video-transcriber:job transcribe-job
+      - name: Polish transcript into plain-language summary with Doubao
+        if: steps.transcript.outcome == 'success'
+        continue-on-error: true
+        run: |
+          if [ -d /tmp/doubao-profile/profile ]; then
+            docker run --rm --name doubao-polish --network host --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
+              -v /tmp/doubao-profile:/doubao-profile -v /tmp/douyin-results:/results \
+              -e VIDEO_RESULT_DIR=/results -e DOUBAO_PROFILE_DIR=/doubao-profile/profile \
+              shared-video-transcriber:job doubao-polish
+          else
+            echo "未恢复豆包浏览器档案，跳过大白话整理"
+          fi
       - name: Finish Douyin networking before Telegram delivery
         if: always() && steps.tailscale.outcome == 'success'
         run: sudo tailscale set --exit-node=
@@ -114,8 +130,9 @@ jobs:
       - name: Remove job container and temporary data
         if: always()
         run: |
-          docker rm -f douyin-job >/dev/null 2>&1 || true
+          docker rm -f douyin-job doubao-polish >/dev/null 2>&1 || true
           find /tmp/douyin-results -type f -delete 2>/dev/null || true
+          rm -rf /tmp/doubao-profile 2>/dev/null || true
       - name: Preserve transcription failure status
         if: always() && steps.transcript.outcome != 'success'
         run: exit 1

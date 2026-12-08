@@ -2,6 +2,7 @@ use age::x25519;
 use serde_json::json;
 use shared_video_transcriber::{
     browser::{auth_state, AuthState},
+    doubao::build_plain_language_prompt,
     media::{
         extract_url, is_non_speech_text, is_silent_pcm_wav, parse_whisper, select_video, Segment,
         TranscribeMode,
@@ -272,4 +273,65 @@ fn detects_silent_and_audible_pcm_wav() {
     fs::write(&audible, make_wav(&[0, 500, -1200, 0])).unwrap();
     assert!(is_silent_pcm_wav(&silent).unwrap());
     assert!(!is_silent_pcm_wav(&audible).unwrap());
+}
+
+#[test]
+fn ocr_suppresses_repeated_chapter_header_across_frames() {
+    let header = OcrRegion {
+        text: "第一幕·认知博弈".into(),
+        confidence: 0.96,
+        bbox: OcrBox {
+            x: 100,
+            y: 120,
+            width: 300,
+            height: 40,
+        },
+    };
+    let frames = vec![
+        OcrFrameOutput {
+            file: "frame_000001.jpg".into(),
+            results: vec![
+                header.clone(),
+                OcrRegion {
+                    text: "先搞清楚一件事".into(),
+                    confidence: 0.95,
+                    bbox: OcrBox {
+                        x: 100,
+                        y: 620,
+                        width: 300,
+                        height: 44,
+                    },
+                },
+            ],
+        },
+        OcrFrameOutput {
+            file: "frame_000002.jpg".into(),
+            results: vec![
+                header,
+                OcrRegion {
+                    text: "面试官不是裁判".into(),
+                    confidence: 0.95,
+                    bbox: OcrBox {
+                        x: 100,
+                        y: 620,
+                        width: 300,
+                        height: 44,
+                    },
+                },
+            ],
+        },
+    ];
+    let transcript = build_transcript(&frames, 1.0, "src", "title", "zh").unwrap();
+    assert_eq!(transcript.segments.len(), 2);
+    assert_eq!(transcript.segments[0].text, "第一幕·认知博弈 先搞清楚一件事");
+    assert_eq!(transcript.segments[1].text, "面试官不是裁判");
+}
+
+#[test]
+fn doubao_prompt_includes_title_origin_and_transcript() {
+    let prompt = build_plain_language_prompt("面试博弈", "ocr", "核心内容");
+    assert!(prompt.contains("画面字幕 OCR 识别"));
+    assert!(prompt.contains("面试博弈"));
+    assert!(prompt.contains("大白话"));
+    assert!(prompt.contains("核心内容"));
 }

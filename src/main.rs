@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use shared_video_transcriber::{
     browser::{AuthState, Browser},
     config::Config,
-    media, network,
+    doubao, media, network,
     profile::{self, Store},
     telegram,
 };
@@ -50,6 +50,8 @@ enum Action {
     },
     /// CI 专用：读取 VIDEO_INPUT，在指定结果目录生成文字稿，不把文字写进 CI 日志
     TranscribeJob,
+    /// CI 专用：调用豆包网页将文字稿整理为大白话 summary.md
+    DoubaoPolish,
     /// CI 专用：读取结果目录，把文字稿发回授权的 Telegram 私聊
     TelegramDeliver,
     /// 下载 whisper.cpp 官方模型（不需要 Python）
@@ -116,6 +118,7 @@ fn execute(cli: Cli) -> Result<()> {
             Ok(())
         }
         Action::TranscribeJob => telegram::transcribe_job(&config),
+        Action::DoubaoPolish => doubao::polish_result_dir(&config),
         Action::TelegramDeliver => telegram::deliver(),
         Action::Model { size } => download_model(&config, &size),
         Action::BrowserCheck => {
