@@ -6,7 +6,6 @@ use std::{
     collections::VecDeque,
     fs,
     net::TcpStream,
-    path::Path,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -29,10 +28,6 @@ impl Browser {
             config.profile().join("browser.ini"),
             include_str!("../config/browser.ini"),
         )?;
-        Self::open_with_user_data(config, &config.profile().join("user-data"), gui)
-    }
-
-    pub fn open_with_user_data(config: &Config, user_data_dir: &Path, gui: bool) -> Result<Self> {
         let mut helpers = Helpers(Vec::new());
         let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":99".into());
         if std::env::var("DISPLAY").is_err() {
@@ -70,7 +65,10 @@ impl Browser {
                 "--disable-dev-shm-usage",
                 "--window-size=1280,800",
             ])
-            .arg(format!("--user-data-dir={}", user_data_dir.display()))
+            .arg(format!(
+                "--user-data-dir={}",
+                config.profile().join("user-data").display()
+            ))
             .arg("about:blank");
         let mut chrome = spawn(&mut command)?;
         let connection = connect_page();

@@ -15,8 +15,6 @@ GitHub 检索后比较：
 | [zibo-chen/newbee-ocr-cli](https://github.com/zibo-chen/newbee-ocr-cli) / [zibo-chen/ocr-rs](https://github.com/zibo-chen/ocr-rs) | 354 stars，近期活跃提交，Apache-2.0 | 固定 v0.2.3 预编译 Linux 二进制，内嵌 PP-OCRv6 tiny 中英多语模型，Rust 通过进程批量调用 `nbocr batch -f jsonl`，保持无 Python 源码树 | v6-tiny 不支持日语专用模式，中文/英文/混合字幕统一走 `chinese`/`english`；模型首次随镜像内置，无需联网下载 |
 | [YaoFANGUK/video-subtitle-extractor](https://github.com/YaoFANGUK/video-subtitle-extractor) | 约 9,791 stars，近期活跃提交，Apache-2.0 | 借鉴其视频按帧率抽帧、过滤低置信度与静止水印、按相似度合并相邻帧生成 SRT 时间轴的设计，结合本项目以纯 Rust 实现 | 原项目依赖 Python 与桌面 GUI，不直接引入 |
 | [tesseract-ocr/tesseract](https://github.com/tesseract-ocr/tesseract) | 约 7.7 万 stars，近期活跃提交，Apache-2.0 | 评估过 Debian 源自带的 tesseract + chi_sim，未采用 | 对短视频彩色描边字体和复杂动态背景识别率明显弱于 PaddleOCR 系列 |
-| [JefferyHcool/BiliNote](https://github.com/JefferyHcool/BiliNote) / [wendy7756/AI-Video-Transcriber](https://github.com/wendy7756/AI-Video-Transcriber) | 7,899 stars (MIT) / 3,460 stars (Apache-2.0)，近期活跃提交 | 借鉴“先规则清洗原始转录、再用模型整理为结构化大白话、保留原文兜底”的两段式流水线 | 原项目依赖独立后端或付费 API Key，未直接引入 |
-| [C0verSnow/LearnWords](https://github.com/C0verSnow/LearnWords) | 当前组织维护项目 | 复用同一 Infisical `/learnwords/github-actions` 中的只读 Supabase 加密豆包浏览器档案（AES-256-GCM）及已验证的豆包网页 DOM 选择器，在本项目内以纯 Rust CDP + Node 解密脚本实现大白话整理，不回写 LearnWords 档案，失败不影响原 3 个文件交付 | 依赖豆包登录态与大陆 Tailscale 出口；登录失效时自动跳过整理并继续交付原始文字稿 |
 
 完整 Chrome 用户目录是明确需求，所以选择 Chromium，而不是只持久化 Cookie 和 localStorage 的 Obscura；不引入 DrissionPage，避免 Python 依赖。browser.ini 记录本工具实际使用的相对路径和启动配置；恢复后统一由 Rust 映射到当前数据目录。
 

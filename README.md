@@ -53,7 +53,7 @@ Worker 密钥通过 Infisical 官方 Cloudflare Secret Sync 分发。`GITHUB_DIS
 
 不要复用其他机器人的 webhook，不要把 R2 密钥或档案解密密钥同步到 Worker。
 
-CI 使用 `.github/workflows/transcribe.yml`。每次从 R2 恢复档案，验证登录后读取抖音页面返回的视频地址，下载音视频并用 FFmpeg 提取 16 kHz 单声道音轨，调用 whisper.cpp 转文字；如果未检测到有效人声（例如纯 BGM 视频），自动用 FFmpeg 抽帧并调用离线 `nbocr` 识别画面字幕、过滤固定水印并合并相邻帧。完整 TXT、SRT、JSON 分别发回 Telegram；视频、音轨和抽帧图片仅是中间文件，不作为结果发送。会话和文字稿不上传 GitHub Artifacts，也不放进 Actions 缓存。
+CI 使用 `.github/workflows/transcribe.yml`。每次从 R2 恢复档案，验证登录后读取抖音页面返回的视频地址，下载音视频并用 FFmpeg 提取 16 kHz 单声道音轨，调用 whisper.cpp 转文字；如果未检测到有效人声（例如纯 BGM 视频），自动用 FFmpeg 抽帧并调用离线 `nbocr` 识别画面字幕、过滤固定水印与常驻标题并按区域去重合并相邻帧。完整 TXT、SRT、JSON 分别发回 Telegram；视频、音轨和抽帧图片仅是中间文件，不作为结果发送。会话和文字稿不上传 GitHub Artifacts，也不放进 Actions 缓存。
 
 Tailscale 使用现有 OAuth 身份和出口 `armbian`；需确认出口在线、获得授权。CI 核对选中设备名称、实际公网地址、中国大陆地区和抖音可达性，不符合就停止。模型和镜像在切换出口前准备。R2 须能经大陆出口访问；抖音处理结束后显式关闭出口，再通过 Runner 默认网络向 Telegram 交付，这两个阶段在 workflow 中分别列出。取流失败不会自动直连重试抖音。GitHub Actions 使用排队式 concurrency，避免同时改同一账号。
 
