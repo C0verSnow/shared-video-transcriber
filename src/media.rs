@@ -105,11 +105,13 @@ pub fn transcribe(
         TranscribeMode::Ocr => {
             crate::ocr::extract_subtitles(config, &media, &directory, &source, &title, language)?
         }
-        TranscribeMode::Audio => {
-            transcribe_audio(config, &media, &audio, &directory, &source, &title, language)?
-        }
+        TranscribeMode::Audio => transcribe_audio(
+            config, &media, &audio, &directory, &source, &title, language,
+        )?,
         TranscribeMode::Auto => {
-            match transcribe_audio(config, &media, &audio, &directory, &source, &title, language) {
+            match transcribe_audio(
+                config, &media, &audio, &directory, &source, &title, language,
+            ) {
                 Ok(transcript) => transcript,
                 Err(_) => {
                     eprintln!("未检测到有效人声，切换为画面字幕 OCR 识别");

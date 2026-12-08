@@ -1,9 +1,12 @@
 # 本文档为4象限的任务清单，全文书写大白话
 
+## 问题1及解决模板：无本地编译环境下 rustfmt 格式差异导致 CI 失败
+
+- [1796691996] 遇到的问题：按仓库规定不在本地跑 Rust 工具链，提交后远端 CI 的 `cargo fmt --all -- --check` 报出 2 处折行格式差异；通用解决步骤：直接通过 `gh api --allow-escape-sequences repos/<owner>/<repo>/actions/jobs/<job_id>/logs` 读取 `Diff in` 精确行级差异，按 diff 逐行修正后推送复验。
+
 ## 想做：
 
-- [1796691477] 推送功能分支并创建 PR，等待 GitHub Actions 远端完成 Rust 格式检查、单元测试、Clippy、Docker 构建及无声硬字幕视频 OCR 端到端测试。
-- [1796691477] 远端 CI 全部通过后合并 PR 并关闭 Issue #4。
+- [1796691996] 等远端 CI 的 Rust（fmt/test/clippy）、webhook、Docker（含无声硬字幕视频 OCR 端到端测试）全部绿灯后合并 PR #5 并关闭 Issue #4。
 
 ## 做完：
 
@@ -13,6 +16,7 @@
 - [1796691477] 新增 `src/ocr.rs`，实现 FFmpeg 抽帧、调用 `nbocr batch -f jsonl` 批量识别、静态水印过滤、按阅读顺序拼行、相邻帧相似度合并与 SRT 生成。
 - [1796691477] 更新 `src/media.rs`、`src/config.rs`、`src/main.rs`、`src/telegram.rs`、`src/lib.rs`，实现无有效人声（含纯 BGM/音乐标记）自动切换 OCR 兜底、CLI `--mode auto|audio|ocr`、`result.json` 的 `source_type` 字段及 Telegram 来源提示。
 - [1796691477] 更新 `Dockerfile` 集成带 SHA256 校验的 `nbocr` v0.2.3 二进制，更新 `.github/workflows/tests.yml` 增加无声硬字幕视频 OCR 端到端 CI 验证，并补充 `tests/regression.rs`、`README.md` 与 `docs/DESIGN.md`。
+- [1796691996] 推送分支并创建 PR #5，根据首轮 CI 日志修正 `src/media.rs` 与 `src/ocr.rs` 的 2 处 `rustfmt` 折行格式并重新整理四象限任务清单。
 
 ## 没做：
 
@@ -21,4 +25,4 @@
 
 ## 在做：
 
-- [1796691477] 提交改动、推送分支并创建 PR 触发远端 CI 检查。
+- [1796691996] 推送格式修复并等待 PR #5 全部远端 CI 检查通过。

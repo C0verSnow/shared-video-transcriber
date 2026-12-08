@@ -211,7 +211,12 @@ pub fn build_transcript(
     let mut indexed: Vec<(usize, &OcrFrameOutput)> = frames
         .iter()
         .enumerate()
-        .map(|(fallback, frame)| (parse_frame_index(&frame.file).unwrap_or(fallback + 1), frame))
+        .map(|(fallback, frame)| {
+            (
+                parse_frame_index(&frame.file).unwrap_or(fallback + 1),
+                frame,
+            )
+        })
         .collect();
     indexed.sort_by_key(|(idx, _)| *idx);
 
