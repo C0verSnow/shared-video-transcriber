@@ -45,6 +45,8 @@ enum Action {
         file: bool,
         #[arg(long, default_value = "zh")]
         language: String,
+        #[arg(long, default_value = "auto")]
+        mode: String,
     },
     /// CI 专用：读取 VIDEO_INPUT，在指定结果目录生成文字稿，不把文字写进 CI 日志
     TranscribeJob,
@@ -105,8 +107,10 @@ fn execute(cli: Cli) -> Result<()> {
             input,
             file,
             language,
+            mode,
         } => {
-            let output = media::transcribe(&config, &input, file, &language)?;
+            let mode = media::TranscribeMode::parse(&mode)?;
+            let output = media::transcribe(&config, &input, file, &language, mode)?;
             println!("{}", output.transcript.text);
             eprintln!("文字稿保存在 {}", output.directory.display());
             Ok(())

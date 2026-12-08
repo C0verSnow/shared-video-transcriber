@@ -67,6 +67,24 @@ jobs:
           docker run --rm -v /tmp/video-models:/models -e WHISPER_MODEL=/models/ggml-tiny.bin shared-video-transcriber:ci model tiny
           docker run --rm -v /tmp/video-models:/models -v /tmp/video-input:/input:ro -e WHISPER_MODEL=/models/ggml-tiny.bin shared-video-transcriber:ci transcribe --file --language en /input/jfk.wav | tee /tmp/transcript.txt
           grep -qi 'country' /tmp/transcript.txt
+      - name: Transcribe silent video with burned-in subtitles via OCR fallback
+        run: |
+          mkdir -p /tmp/video-ocr-data
+          chmod 777 /tmp/video-input /tmp/video-ocr-data
+          docker run --rm --entrypoint sh -v /tmp/video-input:/input shared-video-transcriber:ci -c '
+            FONT=$(find /usr/share/fonts -type f \( -name "NotoSansCJK*.ttc" -o -name "NotoSansCJK*.otf" \) | head -n 1)
+            test -n "$FONT"
+            ffmpeg -nostdin -y -f lavfi -i color=c=black:s=720x480:d=4:r=25 \
+              -f lavfi -i anullsrc=r=16000:cl=mono \
+              -vf "drawtext=fontfile=$FONT:text=你好世界:fontcolor=white:fontsize=56:x=(w-text_w)/2:y=h-120:enable=between(t\,0\,2),drawtext=fontfile=$FONT:text=画面字幕测试:fontcolor=white:fontsize=56:x=(w-text_w)/2:y=h-120:enable=between(t\,2\,4)" \
+              -shortest -c:v libx264 -pix_fmt yuv420p -c:a aac /input/silent-sub.mp4
+          '
+          docker run --rm -v /tmp/video-models:/models -v /tmp/video-input:/input:ro -v /tmp/video-ocr-data:/data \
+            -e WHISPER_MODEL=/models/ggml-tiny.bin shared-video-transcriber:ci \
+            transcribe --file --language zh /input/silent-sub.mp4 | tee /tmp/ocr-transcript.txt
+          grep -q '你好世界' /tmp/ocr-transcript.txt
+          grep -q '画面字幕测试' /tmp/ocr-transcript.txt
+          grep -q '"source_type": "ocr"' /tmp/video-ocr-data/jobs/*/result.json
       - name: Package login image built by remote CI
         if: github.event_name == 'push'
         run: docker save shared-video-transcriber:ci | gzip > login-image.tar.gz
