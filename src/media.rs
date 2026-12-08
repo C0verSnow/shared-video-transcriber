@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -161,6 +161,9 @@ fn transcribe_audio(
             .arg(audio),
         "提取音轨",
     )?;
+    if is_silent_pcm_wav(audio)? {
+        bail!("音频轨为静音，未检测到有效人声");
+    }
     eprintln!("正在转文字");
     let prefix = directory.join("transcript");
     run(
@@ -312,7 +315,6 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
     }
     let path = directory.join("source.mp4");
     let mut file = File::create(&path)?;
-    use std::io::Read;
     let copied = io::copy(&mut response.by_ref().take(maximum + 1), &mut file)?;
     if copied > maximum {
         fs::remove_file(&path)?;
@@ -437,4 +439,42 @@ pub fn is_non_speech_text(text: &str) -> bool {
         }
     }
     !cleaned.chars().any(char::is_alphanumeric)
+}
+
+const SILENT_PCM_PEAK: u16 = 128;
+
+// Detect silent 16-bit PCM WAV tracks before Whisper so whisper.cpp cannot
+// hallucinate spoken text on completely muted videos.
+pub fn is_silent_pcm_wav(path: &Path) -> Result<bool> {
+    let mut reader = io::BufReader::new(File::open(path)?);
+    let mut riff = [0u8; 12];
+    if reader.read_exact(&mut riff).is_err() {
+        return Ok(false);
+    }
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return Ok(false);
+    }
+    let mut header = [0u8; 8];
+    loop {
+        if reader.read_exact(&mut header).is_err() {
+            return Ok(true);
+        }
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
+        if &header[0..4] == b"data" {
+            let mut remaining = size / 2;
+            let mut sample_bytes = [0u8; 2];
+            while remaining > 0 {
+                if reader.read_exact(&mut sample_bytes).is_err() {
+                    break;
+                }
+                if i16::from_le_bytes(sample_bytes).unsigned_abs() >= SILENT_PCM_PEAK {
+                    return Ok(false);
+                }
+                remaining -= 1;
+            }
+            return Ok(true);
+        }
+        let skip = size + (size & 1);
+        io::copy(&mut reader.by_ref().take(skip), &mut io::sink())?;
+    }
 }

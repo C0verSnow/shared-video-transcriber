@@ -3,7 +3,8 @@ use serde_json::json;
 use shared_video_transcriber::{
     browser::{auth_state, AuthState},
     media::{
-        extract_url, is_non_speech_text, parse_whisper, select_video, Segment, TranscribeMode,
+        extract_url, is_non_speech_text, is_silent_pcm_wav, parse_whisper, select_video, Segment,
+        TranscribeMode,
     },
     ocr::{build_transcript, format_srt, parse_nbocr_jsonl, OcrBox, OcrFrameOutput, OcrRegion},
     profile::{decrypt_archive, encrypt_archive},
@@ -239,4 +240,36 @@ fn full_profile_roundtrip_preserves_ini_databases_and_caches() {
     fs::create_dir(&rejected).unwrap();
     assert!(decrypt_archive(&encrypted, &rejected, &key).is_err());
     assert_eq!(fs::read_dir(rejected).unwrap().count(), 0);
+}
+
+#[test]
+fn detects_silent_and_audible_pcm_wav() {
+    let work = tempfile::tempdir().unwrap();
+    let silent = work.path().join("silent.wav");
+    let audible = work.path().join("audible.wav");
+    let make_wav = |samples: &[i16]| {
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&32000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    };
+    fs::write(&silent, make_wav(&[0, 10, -10, 0])).unwrap();
+    fs::write(&audible, make_wav(&[0, 500, -1200, 0])).unwrap();
+    assert!(is_silent_pcm_wav(&silent).unwrap());
+    assert!(!is_silent_pcm_wav(&audible).unwrap());
 }
