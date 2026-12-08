@@ -1,6 +1,6 @@
 # 抖音转文字
 
-把抖音视频的分享链接发给 Telegram 机器人，远端 GitHub Actions 获取视频并识别人声，机器人发回完整 TXT、SRT 字幕和带时间戳 JSON。只做抖音转文字。
+把抖音视频的分享链接发给 Telegram 机器人，远端 GitHub Actions 获取视频并识别人声；若视频没有有效人声（如纯 BGM 配画面字幕），自动抽帧做离线 OCR 识别画面字幕，最终发回完整 TXT、SRT 字幕和带时间戳 JSON。只做抖音转文字。
 
 ```mermaid
 flowchart LR
@@ -12,7 +12,7 @@ flowchart LR
   ASR --> TXT[Telegram 文字稿文件]
 ```
 
-项目没有 Python 脚本，不使用 yt-dlp。Rust 负责登录检查、抖音视频取流、下载、任务执行、档案加密和结果交付；Chromium 提供完整网页环境，FFmpeg 提取音轨，whisper.cpp 识别人声。Webhook 使用原生 JavaScript Worker，无前端构建。
+项目没有 Python 脚本，不使用 yt-dlp。Rust 负责登录检查、抖音视频取流、下载、任务执行、画面字幕去重合并、档案加密和结果交付；Chromium 提供完整网页环境，FFmpeg 提取音轨与抽帧，whisper.cpp 识别人声，nbocr（PaddleOCR v6）在无有效人声时离线识别画面字幕。Webhook 使用原生 JavaScript Worker，无前端构建。
 
 ## 第一次准备
 
@@ -53,7 +53,7 @@ Worker 密钥通过 Infisical 官方 Cloudflare Secret Sync 分发。`GITHUB_DIS
 
 不要复用其他机器人的 webhook，不要把 R2 密钥或档案解密密钥同步到 Worker。
 
-CI 使用 `.github/workflows/transcribe.yml`。每次从 R2 恢复档案，验证登录后读取抖音页面返回的视频地址，下载音视频并用 FFmpeg 提取 16 kHz 单声道音轨，调用 whisper.cpp 转文字。完整 TXT、SRT、JSON 分别发回 Telegram；视频和音轨仅是中间文件，不作为结果发送。会话和文字稿不上传 GitHub Artifacts，也不放进 Actions 缓存。
+CI 使用 `.github/workflows/transcribe.yml`。每次从 R2 恢复档案，验证登录后读取抖音页面返回的视频地址，下载音视频并用 FFmpeg 提取 16 kHz 单声道音轨，调用 whisper.cpp 转文字；如果未检测到有效人声（例如纯 BGM 视频），自动用 FFmpeg 抽帧并调用离线 `nbocr` 识别画面字幕、过滤固定水印与常驻标题并按区域去重合并相邻帧。完整 TXT、SRT、JSON 分别发回 Telegram；视频、音轨和抽帧图片仅是中间文件，不作为结果发送。会话和文字稿不上传 GitHub Artifacts，也不放进 Actions 缓存。
 
 Tailscale 使用现有 OAuth 身份和出口 `armbian`；需确认出口在线、获得授权。CI 核对选中设备名称、实际公网地址、中国大陆地区和抖音可达性，不符合就停止。模型和镜像在切换出口前准备。R2 须能经大陆出口访问；抖音处理结束后显式关闭出口，再通过 Runner 默认网络向 Telegram 交付，这两个阶段在 workflow 中分别列出。取流失败不会自动直连重试抖音。GitHub Actions 使用排队式 concurrency，避免同时改同一账号。
 
@@ -67,6 +67,7 @@ shared-video-transcriber upload
 shared-video-transcriber restore
 shared-video-transcriber model small
 shared-video-transcriber transcribe '抖音分享文字或链接'
+shared-video-transcriber transcribe --mode ocr '抖音分享文字或链接'
 shared-video-transcriber transcribe --file /input/example.wav
 shared-video-transcriber transcribe-job
 shared-video-transcriber telegram-deliver
@@ -74,12 +75,12 @@ shared-video-transcriber telegram-deliver
 
 `transcribe-job` 从 `VIDEO_INPUT` 读取本次请求，将结果写到 `VIDEO_RESULT_DIR`，不把正文写进 CI 日志；`telegram-deliver` 从结果目录向 `TELEGRAM_CHAT_ID` 交付。只接收允许名单内的私聊 ID。`WHISPER_MODEL` 指向 ggml 模型文件；默认 small，语言默认中文。本地音视频入口用于诊断和远端回归，原文件不会被删除。
 
-每次结果保存在独立的 `VIDEO_DATA_DIR/jobs/<任务 ID>`：`transcript.txt`、`transcript.srt`、Whisper 原始 `transcript.json` 和统一结构的 `result.json`。没有人声时明确失败，不发送假文字。
+每次结果保存在独立的 `VIDEO_DATA_DIR/jobs/<任务 ID>`：`transcript.txt`、`transcript.srt`、Whisper 原始 `transcript.json`（语音路径）和统一结构的 `result.json`（包含 `source_type`: `audio` 或 `ocr`）。语音与画面字幕都识别不到有效文字时明确失败，不发送假文字。
 
-抖音页面、登录接口和风控会变化。Cookie 存在不等于登录有效；跨设备恢复也不保证免验证码。过期后重新运行 Docker 登录。这里只转录可访问视频的人声，不识别画面文字，也不承诺付费内容、直播、图集和合集。
+抖音页面、登录接口和风控会变化。Cookie 存在不等于登录有效；跨设备恢复也不保证免验证码。过期后重新运行 Docker 登录。这里优先转录可访问视频的人声，无有效人声时自动兜底识别画面硬字幕（支持 `--mode auto|audio|ocr` 手动切换），不承诺付费内容、直播、图集和合集。
 
 ## 验证和实现来源
 
 本地只做代码阅读、语法与差异检查；Rust 编译、测试、Docker 构建、真实 Chromium 与样例音频识别均在 GitHub Actions 运行。详细验收记录见 [tasklist.md](tasklist.md)，来源比较见 [设计说明](docs/DESIGN.md)。
 
-MIT。语音识别基于 [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp)；登录网页基于 [noVNC](https://github.com/novnc/noVNC)。
+MIT。语音识别基于 [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp)；画面字幕 OCR 基于 [zibo-chen/newbee-ocr-cli](https://github.com/zibo-chen/newbee-ocr-cli)（[zibo-chen/ocr-rs](https://github.com/zibo-chen/ocr-rs)）；登录网页基于 [noVNC](https://github.com/novnc/noVNC)。

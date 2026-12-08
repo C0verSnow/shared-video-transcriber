@@ -12,6 +12,9 @@ GitHub 检索后比较：
 | [C0verSnow/TGMusic](https://github.com/C0verSnow/TGMusic/tree/main/scripts) | 当前组织维护的 MIT 项目 | 借鉴先人工登录、验证、正常停浏览器，再归档完整 ini 和用户目录的顺序；本项目自行用 Rust 实现 | Chrome 版本、Linux 密钥环和设备环境影响恢复；不能只备份 ini 或只看 Cookie |
 | [noVNC/noVNC](https://github.com/novnc/noVNC) | 固定 v1.6.0，MPL-2.0 | 使用浏览器内的 VNC 客户端，Rust/axum 转接 x11vnc 字节流 | 只在宿主回环地址开放；不使用 Python websockify |
 | [str4d/rage](https://github.com/str4d/rage) | MIT OR Apache-2.0 | 使用 age crate 的 X25519 和流式认证加密，不自行设计密码协议 | 必须读完并验证密文尾部；解密失败不把部分档案切换成正式目录 |
+| [zibo-chen/newbee-ocr-cli](https://github.com/zibo-chen/newbee-ocr-cli) / [zibo-chen/ocr-rs](https://github.com/zibo-chen/ocr-rs) | 354 stars，近期活跃提交，Apache-2.0 | 固定 v0.2.3 预编译 Linux 二进制，内嵌 PP-OCRv6 tiny 中英多语模型，Rust 通过进程批量调用 `nbocr batch -f jsonl`，保持无 Python 源码树 | v6-tiny 不支持日语专用模式，中文/英文/混合字幕统一走 `chinese`/`english`；模型首次随镜像内置，无需联网下载 |
+| [YaoFANGUK/video-subtitle-extractor](https://github.com/YaoFANGUK/video-subtitle-extractor) | 约 9,791 stars，近期活跃提交，Apache-2.0 | 借鉴其视频按帧率抽帧、过滤低置信度与静止水印、按相似度合并相邻帧生成 SRT 时间轴的设计，结合本项目以纯 Rust 实现 | 原项目依赖 Python 与桌面 GUI，不直接引入 |
+| [tesseract-ocr/tesseract](https://github.com/tesseract-ocr/tesseract) | 约 7.7 万 stars，近期活跃提交，Apache-2.0 | 评估过 Debian 源自带的 tesseract + chi_sim，未采用 | 对短视频彩色描边字体和复杂动态背景识别率明显弱于 PaddleOCR 系列 |
 
 完整 Chrome 用户目录是明确需求，所以选择 Chromium，而不是只持久化 Cookie 和 localStorage 的 Obscura；不引入 DrissionPage，避免 Python 依赖。browser.ini 记录本工具实际使用的相对路径和启动配置；恢复后统一由 Rust 映射到当前数据目录。
 

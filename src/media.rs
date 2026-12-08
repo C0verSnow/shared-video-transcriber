@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -21,6 +21,28 @@ use std::{
 };
 use url::Url;
 use uuid::Uuid;
+
+fn default_source_type() -> String {
+    "audio".into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscribeMode {
+    Auto,
+    Audio,
+    Ocr,
+}
+
+impl TranscribeMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "audio" => Ok(Self::Audio),
+            "ocr" => Ok(Self::Ocr),
+            _ => bail!("不支持的识别模式（可选：auto、audio、ocr）"),
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Segment {
@@ -35,6 +57,8 @@ pub struct Transcript {
     pub title: String,
     pub text: String,
     pub language: String,
+    #[serde(default = "default_source_type")]
+    pub source_type: String,
     pub segments: Vec<Segment>,
 }
 
@@ -43,11 +67,17 @@ pub struct Output {
     pub transcript: Transcript,
 }
 
-pub fn transcribe(config: &Config, input: &str, local: bool, language: &str) -> Result<Output> {
+pub fn transcribe(
+    config: &Config,
+    input: &str,
+    local: bool,
+    language: &str,
+    mode: TranscribeMode,
+) -> Result<Output> {
     if !matches!(language, "auto" | "zh" | "en" | "ja" | "ko") {
         bail!("不支持的转录语言");
     }
-    if !config.model.is_file() {
+    if mode != TranscribeMode::Ocr && !config.model.is_file() {
         bail!("找不到 Whisper 模型，请先设置 WHISPER_MODEL 或下载模型");
     }
     let source = if local {
@@ -70,36 +100,39 @@ pub fn transcribe(config: &Config, input: &str, local: bool, language: &str) -> 
         eprintln!("检查抖音登录并获取视频");
         download(config, &source, &directory)?
     };
-    eprintln!("提取音轨");
     let audio = directory.join("audio.wav");
-    run(
-        Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-i"])
-            .arg(media)
-            .args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
-            .arg(&audio),
-        "提取音轨",
-    )?;
-    eprintln!("正在转文字");
-    let prefix = directory.join("transcript");
-    run(
-        Command::new(&config.whisper)
-            .arg("-m")
-            .arg(&config.model)
-            .arg("-f")
-            .arg(&audio)
-            .args(["-l", language, "-oj", "-osrt", "-otxt", "-of"])
-            .arg(&prefix),
-        "Whisper 语音识别",
-    )?;
-    let value: Value = serde_json::from_reader(File::open(directory.join("transcript.json"))?)?;
-    let transcript = parse_whisper(&value, &source, &title)?;
+    let transcript = match mode {
+        TranscribeMode::Ocr => {
+            crate::ocr::extract_subtitles(config, &media, &directory, &source, &title, language)?
+        }
+        TranscribeMode::Audio => transcribe_audio(
+            config, &media, &audio, &directory, &source, &title, language,
+        )?,
+        TranscribeMode::Auto => {
+            match transcribe_audio(
+                config, &media, &audio, &directory, &source, &title, language,
+            ) {
+                Ok(transcript) => transcript,
+                Err(_) => {
+                    eprintln!("未检测到有效人声，切换为画面字幕 OCR 识别");
+                    crate::ocr::extract_subtitles(
+                        config, &media, &directory, &source, &title, language,
+                    )
+                    .map_err(|ocr_err| {
+                        anyhow::anyhow!("未识别到有效人声，且画面字幕识别未成功：{ocr_err}")
+                    })?
+                }
+            }
+        }
+    };
     fs::write(
         directory.join("result.json"),
         serde_json::to_vec_pretty(&transcript)?,
     )?;
     // Media are only intermediate inputs; the original local file is never removed.
-    fs::remove_file(audio)?;
+    if audio.exists() {
+        fs::remove_file(audio)?;
+    }
     let downloaded = directory.join("source.mp4");
     if downloaded.exists() {
         fs::remove_file(downloaded)?;
@@ -108,6 +141,43 @@ pub fn transcribe(config: &Config, input: &str, local: bool, language: &str) -> 
         directory,
         transcript,
     })
+}
+
+fn transcribe_audio(
+    config: &Config,
+    media: &Path,
+    audio: &Path,
+    directory: &Path,
+    source: &str,
+    title: &str,
+    language: &str,
+) -> Result<Transcript> {
+    eprintln!("提取音轨");
+    run(
+        Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(media)
+            .args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+            .arg(audio),
+        "提取音轨",
+    )?;
+    if is_silent_pcm_wav(audio)? {
+        bail!("音频轨为静音，未检测到有效人声");
+    }
+    eprintln!("正在转文字");
+    let prefix = directory.join("transcript");
+    run(
+        Command::new(&config.whisper)
+            .arg("-m")
+            .arg(&config.model)
+            .arg("-f")
+            .arg(audio)
+            .args(["-l", language, "-oj", "-osrt", "-otxt", "-of"])
+            .arg(&prefix),
+        "Whisper 语音识别",
+    )?;
+    let value: Value = serde_json::from_reader(File::open(directory.join("transcript.json"))?)?;
+    parse_whisper(&value, source, title)
 }
 
 pub fn extract_url(text: &str) -> Result<String> {
@@ -245,7 +315,6 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
     }
     let path = directory.join("source.mp4");
     let mut file = File::create(&path)?;
-    use std::io::Read;
     let copied = io::copy(&mut response.by_ref().take(maximum + 1), &mut file)?;
     if copied > maximum {
         fs::remove_file(&path)?;
@@ -329,7 +398,7 @@ pub fn parse_whisper(value: &Value, source: &str, title: &str) -> Result<Transcr
             end: part.offsets.to as f64 / 1000.0,
             text: part.text.trim().to_owned(),
         })
-        .filter(|segment| !segment.text.is_empty())
+        .filter(|segment| !is_non_speech_text(&segment.text))
         .collect();
     if segments.is_empty() {
         bail!("没有识别到语音，请确认视频包含可听清的人声");
@@ -344,6 +413,68 @@ pub fn parse_whisper(value: &Value, source: &str, title: &str) -> Result<Transcr
         title: title.into(),
         text,
         language: raw.result.language,
+        source_type: "audio".into(),
         segments,
     })
+}
+
+pub fn is_non_speech_text(text: &str) -> bool {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut bracket_end: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(close) = bracket_end {
+            if ch == close {
+                bracket_end = None;
+            }
+            continue;
+        }
+        match ch {
+            '[' => bracket_end = Some(']'),
+            '(' => bracket_end = Some(')'),
+            '（' => bracket_end = Some('）'),
+            '【' => bracket_end = Some('】'),
+            '<' => bracket_end = Some('>'),
+            '♪' | '♫' | '🎵' | '🎶' => {}
+            _ => cleaned.push(ch),
+        }
+    }
+    !cleaned.chars().any(char::is_alphanumeric)
+}
+
+const SILENT_PCM_PEAK: u16 = 128;
+
+// Detect silent 16-bit PCM WAV tracks before Whisper so whisper.cpp cannot
+// hallucinate spoken text on completely muted videos.
+pub fn is_silent_pcm_wav(path: &Path) -> Result<bool> {
+    let mut reader = io::BufReader::new(File::open(path)?);
+    let mut riff = [0u8; 12];
+    if reader.read_exact(&mut riff).is_err() {
+        return Ok(false);
+    }
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return Ok(false);
+    }
+    let mut header = [0u8; 8];
+    loop {
+        if reader.read_exact(&mut header).is_err() {
+            return Ok(true);
+        }
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as u64;
+        if &header[0..4] == b"data" {
+            let mut remaining = size / 2;
+            let mut sample_bytes = [0u8; 2];
+            while remaining > 0 {
+                if reader.read_exact(&mut sample_bytes).is_err() {
+                    break;
+                }
+                if i16::from_le_bytes(sample_bytes).unsigned_abs() >= SILENT_PCM_PEAK {
+                    return Ok(false);
+                }
+                remaining -= 1;
+            }
+            return Ok(true);
+        }
+        let skip = size + (size & 1);
+        io::copy(&mut reader.by_ref().take(skip), &mut io::sink())?;
+    }
 }

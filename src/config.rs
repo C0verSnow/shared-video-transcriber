@@ -13,6 +13,7 @@ pub struct Config {
     pub model: PathBuf,
     pub chromium: String,
     pub whisper: String,
+    pub ocr: String,
     pub login_timeout: Duration,
 }
 
@@ -34,6 +35,7 @@ impl Config {
                 .into(),
             chromium: env::var("CHROMIUM_BIN").unwrap_or_else(|_| "chromium".into()),
             whisper: env::var("WHISPER_BIN").unwrap_or_else(|_| "whisper-cli".into()),
+            ocr: env::var("OCR_BIN").unwrap_or_else(|_| "nbocr".into()),
             login_timeout: Duration::from_secs(login_timeout),
         })
     }

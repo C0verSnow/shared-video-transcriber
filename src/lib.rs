@@ -2,6 +2,7 @@ pub mod browser;
 pub mod config;
 pub mod media;
 pub mod network;
+pub mod ocr;
 pub mod portal;
 pub mod profile;
 

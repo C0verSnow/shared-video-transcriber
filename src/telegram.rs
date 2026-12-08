@@ -11,7 +11,11 @@ pub fn transcribe_job(config: &Config) -> Result<()> {
     let input = required("VIDEO_INPUT")?;
     let directory = PathBuf::from(required("VIDEO_RESULT_DIR")?);
     fs::create_dir_all(&directory)?;
-    match media::transcribe(config, &input, false, "zh") {
+    let mode = match std::env::var("VIDEO_MODE") {
+        Ok(value) if !value.trim().is_empty() => media::TranscribeMode::parse(value.trim())?,
+        _ => media::TranscribeMode::Auto,
+    };
+    match media::transcribe(config, &input, false, "zh", mode) {
         Ok(output) => {
             for name in ["transcript.txt", "transcript.srt", "result.json"] {
                 fs::copy(output.directory.join(name), directory.join(name))?;
@@ -58,13 +62,22 @@ pub fn deliver() -> Result<()> {
             bail!("Telegram 拒绝文件发送");
         }
     }
-    message(
-        &client,
-        &token,
-        &chat,
-        "转文字完成，TXT、SRT 和时间戳 JSON 已发送。",
-    )?;
+    let summary = completion_message(&directory.join("result.json"));
+    message(&client, &token, &chat, summary)?;
     Ok(())
+}
+
+fn completion_message(result_path: &std::path::Path) -> &'static str {
+    let is_ocr = fs::read_to_string(result_path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+        .and_then(|value| value["source_type"].as_str().map(|s| s == "ocr"))
+        .unwrap_or(false);
+    if is_ocr {
+        "未检测到有效人声，已通过画面字幕识别完成，TXT、SRT 和时间戳 JSON 已发送。"
+    } else {
+        "转文字完成，TXT、SRT 和时间戳 JSON 已发送。"
+    }
 }
 
 pub fn message(client: &Client, token: &str, chat: &str, text: &str) -> Result<()> {
