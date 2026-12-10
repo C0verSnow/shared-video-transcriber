@@ -104,7 +104,9 @@ jobs:
           version: '1.104.7'
       - name: Select the mainland exit after joining the tailnet
         if: steps.restore.outcome == 'success'
-        run: sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
+        run: |
+          tailscale ping --c=3 --timeout=10s --until-direct=false "$TAILSCALE_EXIT_NODE" || true
+          sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
       - name: Transcribe through the mainland exit node
         id: transcript
         if: steps.restore.outcome == 'success'

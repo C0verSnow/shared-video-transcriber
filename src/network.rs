@@ -56,8 +56,10 @@ pub fn parse_cloudflare_trace_mainland(body: &str) -> Result<bool> {
     Ok(body.lines().any(|line| line == "loc=CN"))
 }
 
+type MainlandProbe = (&'static str, fn(&str) -> Result<bool>);
+
 fn verify_mainland_ip(client: &Client) -> Result<()> {
-    let probes: [(&str, fn(&str) -> Result<bool>); 2] = [
+    let probes: [MainlandProbe; 2] = [
         ("https://myip.ipip.net/json", parse_ipip_mainland),
         (
             "https://www.cloudflare.com/cdn-cgi/trace",

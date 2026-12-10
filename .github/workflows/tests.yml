@@ -149,6 +149,7 @@ jobs:
           NETWORK_MODE: tailscale
           VIDEO_DATA_DIR: /work-data/state
         run: |
+          tailscale ping --c=3 --timeout=10s --until-direct=false "$TAILSCALE_EXIT_NODE" || true
           sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
           docker run --rm --network host --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
             -v /tmp/douyin-check-data:/work-data \

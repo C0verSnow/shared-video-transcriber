@@ -46,6 +46,7 @@ async function checkMainlandExit() {
         if (!response.ok) throw Error(`${probe.name} 返回 HTTP ${response.status}`);
         ok = probe.isMainland(await response.text());
       } catch (error) {
+        console.error(`${probe.name} 探测异常：${error?.cause?.code || error.message}`);
         lastError = error;
         continue;
       }
@@ -54,6 +55,7 @@ async function checkMainlandExit() {
     }
     if (attempt < 3) {
       console.error(`大陆出口检查失败，准备重试（第 ${attempt}/3 次）`);
+      spawnSync('tailscale', ['ping', '--c=2', '--timeout=10s', '--until-direct=false', process.env.TAILSCALE_EXIT_NODE], { stdio: 'inherit' });
       await sleep(3000);
     }
   }
@@ -66,6 +68,7 @@ const data = JSON.parse(status.stdout);
 const peer = Object.values(data.Peer || {}).find(item => item.HostName === process.env.TAILSCALE_EXIT_NODE);
 if (!peer?.Online || !peer.ExitNodeOption) throw Error('指定出口没有在线或未获准提供公网出口');
 console.log('已核对指定 exit node 在线且获准使用');
+spawnSync('tailscale', ['ping', '--c=3', '--timeout=10s', '--until-direct=false', process.env.TAILSCALE_EXIT_NODE], { stdio: 'inherit' });
 const result = spawnSync('sudo', ['tailscale','set','--exit-node='+process.env.TAILSCALE_EXIT_NODE,'--exit-node-allow-lan-access=false'], { encoding:'utf8' });
 if (result.status) throw Error('无法选择指定出口');
 try {
