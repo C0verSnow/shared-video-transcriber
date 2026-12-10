@@ -61,17 +61,24 @@ jobs:
           tags: shared-video-transcriber:job
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: model-cache
         with:
           path: /tmp/video-models
           key: whisper-cpp-v1.9.5-small
       - name: Prepare speech model before switching exit node
+        id: model
         run: |
           mkdir -p /tmp/video-models
           chmod 777 /tmp/video-models
           if [ ! -s /tmp/video-models/ggml-small.bin ]; then
             docker run --rm -v /tmp/video-models:/models shared-video-transcriber:job model small
           fi
+      - uses: actions/cache/save@v4
+        if: steps.model.outcome == 'success' && steps.model-cache.outputs.cache-hit != 'true'
+        with:
+          path: /tmp/video-models
+          key: whisper-cpp-v1.9.5-small
       - name: Prepare private working directories
         run: mkdir -m 777 /tmp/douyin-results /tmp/douyin-data
       - name: Restore encrypted profile before switching exit node

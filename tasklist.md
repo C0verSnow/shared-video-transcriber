@@ -32,9 +32,17 @@
 
 - [1796895442] 遇到的问题：在 run `48515608493` 中，容器内 `transcriber`（uid 1000）用 `NamedTempFile` 下载并持久化 `/tmp/video-models/ggml-small.bin`，默认权限为 `0600`，任务结束时宿主机 `runner`（uid 1001）执行 `actions/cache@v4` 打包时报 `/usr/bin/tar: Cannot open: Permission denied`，导致模型每次重新下载；通用解决步骤：公开模型文件持久化后显式设置 `0o644` 权限，让宿主机缓存步骤可读。
 
+## 问题9及解决模板：经大陆 Tailscale 中转打开抖音视频页单次 60 秒无重试、首页流未卸载、`Network.getResponseBody` 丢响应体与模型缓存失败跳过
+
+- [1796905792] 遇到的问题：run `48521561058`（job `149065341167`）中，R2 恢复、Tailscale 出口检查与抖音首页验登录均在数秒内通过，但打开目标视频链接 `https://v.douyin.com/MQ_Bp9xZCmw/` 后等待 60 秒未捕获到视频信息直接失败，且日志看不出死因；后续 run `48545107125` 的新增诊断日志实证 `aweme/detail` 确实会触发 `Network.getResponseBody：No resource with given identifier found`；同时验登录只调了 `Page.stopLoading` 未切 `about:blank`（首页流抢带宽）、缺 `RENDER_DATA` 和 DOM `<video>` 兜底、`actions/cache@v4` 任务失败时跳过保存 488MB 模型、`telegram-deliver` 发完失败通知仍返回退出码 1 与最后一步重复报红；通用解决步骤：验登录通过后切 `about:blank` 卸载首页流；将 CDP 缓存升至 50MB/20MB，支持 `aweme/detail`（v1/v2）、`window._ROUTER_DATA`、`RENDER_DATA`（含驼峰 `playAddr`/`bitRateList`）及页面 `<video>` 兜底，遇到 `Network.getResponseBody` 读取失败立即触发嵌入式 SSR 兜底；借鉴 `Evil0ctal/Douyin_TikTok_Download_API` 与 `jiji262/douyin-downloader` 区分 `filter_detail.filter_reason`、风控与验证码并输出脱敏诊断日志，非致命场景自动重试最多 3 轮（已跳转规范 `/video/<id>` 时直接复用）；workflow 改为 `actions/cache/restore@v4` + 模型准备后立刻 `actions/cache/save@v4`；`telegram-deliver` 成功送达失败通知后返回 0，交由 `Preserve transcription failure status` 统一保留失败状态。
+
+## 问题10及解决模板：Rust `reqwest` 未绑定 IPv4 导致经大陆 Tailscale 出口访问双栈域名卡 IPv6 超时
+
+- [1796905792] 遇到的问题：在 PR #9 的 `configuration` 检查（job `149140800806`）中，同机用 `curl -4` 的 `check-deployment.mjs` 6 秒通过，但随后 `src/network.rs` 的 `reqwest` 探测 `myip.ipip.net/json` 与 `www.cloudflare.com/cdn-cgi/trace` 连续 3 轮均卡满 15 秒连接超时失败（总耗时 102 秒），原因是 `reqwest`/`hyper` 默认无 Happy Eyeballs，对双栈域名先试 IPv6 而在大陆 Tailscale 出口上 IPv6 黑洞丢包；通用解决步骤：在 `src/network.rs` 与 `src/media.rs` 构造 `reqwest::blocking::Client` 时显式加 `.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))` 锁定 IPv4，并在探测失败时打印脱敏的探测 URL 与错误原因。
+
 ## 想做：
 
-- [1796895442] 等待最终提交的 `Rust and Docker checks`（含 `rust`、`webhook`、`docker`、`configuration`）全绿后，合并 PR #7 并确认 Issue #6 关闭。
+- [1796905792] 等待最终提交的 `Rust and Docker checks`（`rust`、`webhook`、`docker`、`configuration`）全绿后，合并 PR #9 并确认 Issue #8 自动关闭。
 
 ## 做完：
 
@@ -51,7 +59,11 @@
 - [1796893262] 在新分支 `fix/issue-6-reliability` 完成 `src/browser.rs`、`src/media.rs`、`src/network.rs`、`src/profile.rs`、`src/telegram.rs`、`src/main.rs`、`scripts/check-deployment.mjs`、`.github/workflows/transcribe.yml`、`.github/workflows/tests.yml`、`tests/regression.rs` 与 `README.md` 的修复并创建 PR #7。
 - [1796893793] 修正全部 `rustfmt` 与 `clippy` 问题，将大陆出口探测升级为 `myip.ipip.net/json` 优先 + `www.cloudflare.com/cdn-cgi/trace` 兜底，PR checks（run `48514414132`）全部通过。
 - [1796895442] 用 Issue #6 原失败链接 `https://v.douyin.com/MQ_Bp9xZCmw/` 跑通 `transcribe.yml` 远端实测（run `48515608493`，总耗时 4 分 09 秒）：R2 直连恢复仅耗时约 7 秒（原 4 分 43 秒）、出口检查 9 秒通过、登录验证 4 秒通过、目标页取流 41 秒成功（证实原 20 秒超时必挂），3 个结果文件成功交付 Telegram。
-- [1796895442] 同步修掉实测日志中发现的 `ggml-small.bin` `0600` 权限导致 `actions/cache@v4` 无法缓存模型的问题，以及 `scripts/check-deployment.mjs` 中 Node `undici` 10 秒连接超时限制。
+- [1796895442] 同步修掉实测日志中发现的 `ggml-small.bin` `0600` 权限导致 `actions/cache@v4` 无法缓存模型的问题，以及 `scripts/check-deployment.mjs` 中 Node `undici` 10 秒连接超时限制，随后合并 PR #7 并关闭 Issue #6。
+- [1796903504] 排查 Issue #8 指向的失败运行 `48521561058`（job `149065341167`），在 GitHub 检索并比较 `Evil0ctal/Douyin_TikTok_Download_API`（Apache-2.0）与 `jiji262/douyin-downloader`（MIT）对抖音 `aweme/detail` 风控与 `filter_detail` 分类的处理，向用户用大白话确认 5 项潜在问题并切出 `fix/issue-8-video-extraction` 分支。
+- [1796903504] 完成 `src/browser.rs`、`src/media.rs`、`src/telegram.rs`、`.github/workflows/transcribe.yml`、`tests/regression.rs`、`docs/DESIGN.md` 与 `README.md` 改动并创建 PR #9。
+- [1796905792] 修正 CI 检出的 1 处 `rustfmt` 折行、1 处 `clippy::sliced_string_as_bytes`，并顺带定位修掉 `configuration`（job `149140800806`）中 `reqwest` 未锁 IPv4 导致大陆出口探测卡 IPv6 超时的问题；`Rust and Docker checks`（run `48544015197`）全部通过。
+- [1796905792] 用原失败链接 `https://v.douyin.com/MQ_Bp9xZCmw/` 跑通 `transcribe.yml` 远端实测（run `48545107125`，5 分 17 秒）：488MB Whisper 模型在切 Tailscale 前成功写入缓存（`Cache saved with key: whisper-cpp-v1.9.5-small`），并实证 `aweme/detail` 出现 `No resource with given identifier found` 后被新增的嵌入式 SSR 兜底在 1.5 秒内救回，4.2 秒下完视频并完成转文字与 Telegram 三文件交付。
 
 ## 没做：
 
@@ -61,4 +73,4 @@
 
 ## 在做：
 
-- [1796895442] 按仓库约定第 n-1 步提交整理后的 `tasklist.md`，第 n 步提交模型权限与部署检查脚本最终修复，推送并确认 CI 全绿后合并 PR #7 并关闭 Issue #6。
+- [1796905792] 按仓库约定第 n-1 步提交整理后的 `tasklist.md`，第 n 步提交 `ReadError` 时立即触发嵌入式 SSR 兜底的小优化，确认最终 CI 全绿后合并 PR #9 并关闭 Issue #8。
