@@ -96,7 +96,9 @@ fn execute(cli: Cli) -> Result<()> {
         }
         Action::SessionCheck => {
             network::check()?;
-            Store::load()?.restore(&config)?;
+            if !config.profile().exists() {
+                Store::load()?.restore(&config)?;
+            }
             let mut browser = Browser::open(&config, false)?;
             media::verify_login(&mut browser)?;
             browser.close()?;

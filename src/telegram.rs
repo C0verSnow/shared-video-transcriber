@@ -5,7 +5,10 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::{multipart, Client};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, thread, time::Duration};
+
+const TELEGRAM_ATTEMPTS: usize = 3;
+const MAX_ERROR_REASON_CHARS: usize = 1000;
 
 pub fn transcribe_job(config: &Config) -> Result<()> {
     let input = required("VIDEO_INPUT")?;
@@ -38,33 +41,58 @@ pub fn deliver() -> Result<()> {
     let token = required("TELEGRAM_BOT_TOKEN")?;
     let directory = PathBuf::from(required("VIDEO_RESULT_DIR")?);
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(120))
         .build()?;
     if !directory.join("result.json").is_file() {
-        let reason = fs::read_to_string(directory.join("error.txt"))
+        let raw_reason = fs::read_to_string(directory.join("error.txt"))
             .unwrap_or_else(|_| "CI 在获取文字稿前失败，请查看 GitHub Actions".into());
+        let reason: String = raw_reason.trim().chars().take(MAX_ERROR_REASON_CHARS).collect();
         message(&client, &token, &chat, &format!("转文字未完成：{reason}"))?;
         bail!("没有完成文字稿，已通知 Telegram");
     }
     for filename in ["transcript.txt", "transcript.srt", "result.json"] {
-        let form = multipart::Form::new()
-            .text("chat_id", chat.clone())
-            .file("document", directory.join(filename))
-            .context("文字稿文件读取失败")?;
-        let value: Value = client
-            .post(format!("https://api.telegram.org/bot{token}/sendDocument"))
-            .multipart(form)
-            .send()
-            .map_err(|_| anyhow::anyhow!("Telegram 文件发送失败"))?
-            .json()
-            .map_err(|_| anyhow::anyhow!("Telegram 文件发送响应异常"))?;
-        if value["ok"] != true {
-            bail!("Telegram 拒绝文件发送");
-        }
+        send_document(&client, &token, &chat, &directory.join(filename))?;
     }
     let summary = completion_message(&directory.join("result.json"));
     message(&client, &token, &chat, summary)?;
     Ok(())
+}
+
+fn send_document(client: &Client, token: &str, chat: &str, path: &std::path::Path) -> Result<()> {
+    let mut last_error = None;
+    for attempt in 1..=TELEGRAM_ATTEMPTS {
+        let form = multipart::Form::new()
+            .text("chat_id", chat.to_owned())
+            .file("document", path)
+            .context("文字稿文件读取失败")?;
+        let response = client
+            .post(format!("https://api.telegram.org/bot{token}/sendDocument"))
+            .multipart(form)
+            .send()
+            .map_err(|_| anyhow::anyhow!("Telegram 文件发送失败"))
+            .and_then(|resp| {
+                resp.json::<Value>()
+                    .map_err(|_| anyhow::anyhow!("Telegram 文件发送响应异常"))
+            });
+        match response {
+            Ok(value) if value["ok"] == true => return Ok(()),
+            Ok(value) => {
+                let code = value["error_code"].as_i64().unwrap_or(0);
+                if code != 429 && code < 500 {
+                    bail!("Telegram 拒绝文件发送");
+                }
+                last_error = Some(anyhow::anyhow!("Telegram 文件发送暂时受限"));
+            }
+            Err(error) => {
+                last_error = Some(error);
+            }
+        }
+        if attempt < TELEGRAM_ATTEMPTS {
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Telegram 文件发送失败")))
 }
 
 fn completion_message(result_path: &std::path::Path) -> &'static str {
@@ -81,15 +109,33 @@ fn completion_message(result_path: &std::path::Path) -> &'static str {
 }
 
 pub fn message(client: &Client, token: &str, chat: &str, text: &str) -> Result<()> {
-    let value: Value = client
-        .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
-        .json(&json!({"chat_id":chat,"text":text}))
-        .send()
-        .map_err(|_| anyhow::anyhow!("Telegram 消息发送失败"))?
-        .json()
-        .map_err(|_| anyhow::anyhow!("Telegram 消息响应异常"))?;
-    if value["ok"] != true {
-        bail!("Telegram 拒绝发送消息，请先向机器人发送 /start");
+    let mut last_error = None;
+    for attempt in 1..=TELEGRAM_ATTEMPTS {
+        let response = client
+            .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
+            .json(&json!({"chat_id":chat,"text":text}))
+            .send()
+            .map_err(|_| anyhow::anyhow!("Telegram 消息发送失败"))
+            .and_then(|resp| {
+                resp.json::<Value>()
+                    .map_err(|_| anyhow::anyhow!("Telegram 消息响应异常"))
+            });
+        match response {
+            Ok(value) if value["ok"] == true => return Ok(()),
+            Ok(value) => {
+                let code = value["error_code"].as_i64().unwrap_or(0);
+                if code != 429 && code < 500 {
+                    bail!("Telegram 拒绝发送消息，请先向机器人发送 /start");
+                }
+                last_error = Some(anyhow::anyhow!("Telegram 消息发送暂时受限"));
+            }
+            Err(error) => {
+                last_error = Some(error);
+            }
+        }
+        if attempt < TELEGRAM_ATTEMPTS {
+            thread::sleep(Duration::from_secs(2));
+        }
     }
-    Ok(())
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Telegram 消息发送失败")))
 }

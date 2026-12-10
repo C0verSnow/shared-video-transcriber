@@ -12,6 +12,10 @@ use std::{
 };
 use tungstenite::{stream::MaybeTlsStream, Message, WebSocket};
 
+const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(30);
+const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(60);
+const NAVIGATE_ATTEMPTS: usize = 3;
+
 pub struct Browser {
     chrome: Child,
     helpers: Vec<Child>,
@@ -86,13 +90,40 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<()> {
-        self.cdp.call("Page.navigate", json!({"url":url}))?;
-        Ok(())
+        let mut last_error = None;
+        for attempt in 1..=NAVIGATE_ATTEMPTS {
+            match self.cdp.call_with_timeout(
+                "Page.navigate",
+                json!({"url": url}),
+                NAVIGATE_TIMEOUT,
+            ) {
+                Ok(result) => {
+                    if let Some(error_text) = navigate_error(&result) {
+                        last_error = Some(anyhow::anyhow!("页面导航失败：{error_text}"));
+                    } else {
+                        return Ok(());
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+            if attempt < NAVIGATE_ATTEMPTS {
+                eprintln!("页面打开超时或异常，准备重试（第 {attempt}/{NAVIGATE_ATTEMPTS} 次）");
+                self.stop_loading();
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("浏览器操作超时：Page.navigate")))
+    }
+
+    pub fn stop_loading(&mut self) {
+        let _ = self.cdp.call_with_timeout("Page.stopLoading", json!({}), Duration::from_secs(5));
     }
 
     pub fn login_state(&mut self) -> Result<AuthState> {
         let result = self.cdp.call("Runtime.evaluate", json!({
-            "expression": "(async()=>{try{const r=await fetch('/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383',{credentials:'include',signal:AbortSignal.timeout(8000)});return await r.json()}catch(e){return null}})()",
+            "expression": "(async()=>{try{const r=await fetch('/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383',{credentials:'include',signal:AbortSignal.timeout(15000)});return await r.json()}catch(e){return null}})()",
             "awaitPromise":true,"returnByValue":true
         }))?;
         Ok(auth_state(&result["result"]["value"]))
@@ -161,11 +192,15 @@ fn connect_page() -> Result<Cdp> {
     for _ in 0..60 {
         if let Ok(response) = client.get("http://127.0.0.1:9222/json/list").send() {
             if let Ok(pages) = response.json::<Vec<Value>>() {
-                if let Some(url) = pages
+                let mut targets = pages
                     .iter()
-                    .filter(|p| p["type"] == "page")
-                    .find_map(|p| p["webSocketDebuggerUrl"].as_str())
-                {
+                    .filter(|p| p["type"] == "page" && p["webSocketDebuggerUrl"].is_string());
+                let first = targets.next();
+                let page = first
+                    .filter(|p| p["url"] == "about:blank")
+                    .or_else(|| targets.find(|p| p["url"] == "about:blank"))
+                    .or(first);
+                if let Some(url) = page.and_then(|p| p["webSocketDebuggerUrl"].as_str()) {
                     return Cdp::connect(url);
                 }
             }
@@ -180,6 +215,13 @@ pub enum AuthState {
     Valid,
     Expired,
     Unknown,
+}
+
+pub fn navigate_error(result: &Value) -> Option<&str> {
+    result["errorText"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 pub fn auth_state(value: &Value) -> AuthState {
@@ -217,6 +259,15 @@ impl Cdp {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.call_with_timeout(method, params, DEFAULT_CDP_TIMEOUT)
+    }
+
+    pub fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         self.socket.send(Message::Text(
@@ -224,13 +275,16 @@ impl Cdp {
                 .to_string()
                 .into(),
         ))?;
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let Some(message) = self.read()? else {
                 continue;
             };
             if message["id"] == id {
-                if message.get("error").is_some() {
+                if let Some(error) = message.get("error") {
+                    if let Some(detail) = error["message"].as_str().filter(|s| !s.is_empty()) {
+                        bail!("浏览器未能完成 {method}：{detail}");
+                    }
                     bail!("浏览器未能完成 {method}");
                 }
                 return Ok(message["result"].clone());

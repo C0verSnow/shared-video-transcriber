@@ -72,30 +72,54 @@ jobs:
           if [ ! -s /tmp/video-models/ggml-small.bin ]; then
             docker run --rm -v /tmp/video-models:/models shared-video-transcriber:job model small
           fi
+      - name: Prepare private working directories
+        run: mkdir -m 777 /tmp/douyin-results /tmp/douyin-data
+      - name: Restore encrypted profile before switching exit node
+        id: restore
+        continue-on-error: true
+        env:
+          NETWORK_MODE: direct
+          VIDEO_DATA_DIR: /work-data/state
+        run: |
+          status=0
+          docker run --rm --network host -v /tmp/douyin-data:/work-data \
+            -e R2_ENDPOINT -e R2_BUCKET -e R2_ACCESS_KEY_ID -e R2_SECRET_ACCESS_KEY \
+            -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e NETWORK_MODE -e VIDEO_DATA_DIR \
+            shared-video-transcriber:job restore 2>/tmp/restore-err.txt || status=$?
+          cat /tmp/restore-err.txt >&2
+          if [ "$status" -ne 0 ]; then
+            sed -n 's/^操作未完成：//p' /tmp/restore-err.txt | tail -n 1 > /tmp/douyin-results/error.txt
+            if [ ! -s /tmp/douyin-results/error.txt ]; then
+              echo "R2 登录档案恢复失败，请查看 GitHub Actions" > /tmp/douyin-results/error.txt
+            fi
+            exit "$status"
+          fi
       - uses: tailscale/github-action@v4
         id: tailscale
+        if: steps.restore.outcome == 'success'
         with:
           oauth-client-id: ${{ env.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ env.TS_OAUTH_SECRET }}
           tags: ${{ env.TAILSCALE_TAGS }}
           version: '1.104.7'
       - name: Select the mainland exit after joining the tailnet
+        if: steps.restore.outcome == 'success'
         run: sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
-      - name: Prepare private result directory
-        run: mkdir -m 777 /tmp/douyin-results
       - name: Transcribe through the mainland exit node
         id: transcript
+        if: steps.restore.outcome == 'success'
         continue-on-error: true
         env:
           VIDEO_INPUT: ${{ inputs.url }}
           NETWORK_MODE: tailscale
+          VIDEO_DATA_DIR: /work-data/state
           VIDEO_RESULT_DIR: /results
         run: |
           docker run --rm --name douyin-job --network host --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
-            -v /tmp/video-models:/models:ro -v /tmp/douyin-results:/results \
+            -v /tmp/video-models:/models:ro -v /tmp/douyin-data:/work-data -v /tmp/douyin-results:/results \
             -v /var/run/tailscale:/var/run/tailscale:ro -v "$(command -v tailscale):/usr/local/bin/tailscale:ro" \
             -e R2_ENDPOINT -e R2_BUCKET -e R2_ACCESS_KEY_ID -e R2_SECRET_ACCESS_KEY \
-            -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e VIDEO_INPUT -e VIDEO_RESULT_DIR \
+            -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e VIDEO_INPUT -e VIDEO_DATA_DIR -e VIDEO_RESULT_DIR \
             -e NETWORK_MODE -e TAILSCALE_EXIT_NODE shared-video-transcriber:job transcribe-job
       - name: Finish Douyin networking before Telegram delivery
         if: always() && steps.tailscale.outcome == 'success'
@@ -115,7 +139,7 @@ jobs:
         if: always()
         run: |
           docker rm -f douyin-job >/dev/null 2>&1 || true
-          find /tmp/douyin-results -type f -delete 2>/dev/null || true
+          sudo rm -rf /tmp/douyin-results /tmp/douyin-data /tmp/restore-err.txt 2>/dev/null || true
       - name: Preserve transcription failure status
-        if: always() && steps.transcript.outcome != 'success'
+        if: always() && (steps.restore.outcome != 'success' || steps.transcript.outcome != 'success')
         run: exit 1

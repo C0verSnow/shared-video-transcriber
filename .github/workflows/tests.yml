@@ -101,6 +101,9 @@ jobs:
     if: github.event_name == 'push' && vars.DOUYIN_SETUP_CHECK == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    concurrency:
+      group: douyin-configuration
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -130,20 +133,34 @@ jobs:
         with:
           name: docker-login-image
           path: /tmp/login-image
-      - name: Restore the real encrypted profile on a new runner
+      - name: Restore the real encrypted profile before switching exit node
+        env:
+          NETWORK_MODE: direct
+          VIDEO_DATA_DIR: /work-data/state
+        run: |
+          mkdir -m 777 /tmp/douyin-check-data
+          docker load --input /tmp/login-image/login-image.tar.gz
+          docker run --rm --network host -v /tmp/douyin-check-data:/work-data \
+            -e R2_ENDPOINT -e R2_BUCKET -e R2_ACCESS_KEY_ID -e R2_SECRET_ACCESS_KEY \
+            -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e NETWORK_MODE -e VIDEO_DATA_DIR \
+            shared-video-transcriber:ci restore
+      - name: Verify restored profile login through the mainland exit node
         env:
           NETWORK_MODE: tailscale
+          VIDEO_DATA_DIR: /work-data/state
         run: |
-          docker load --input /tmp/login-image/login-image.tar.gz
           sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
           docker run --rm --network host --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
+            -v /tmp/douyin-check-data:/work-data \
             -v /var/run/tailscale:/var/run/tailscale:ro -v "$(command -v tailscale):/usr/local/bin/tailscale:ro" \
             -e R2_ENDPOINT -e R2_BUCKET -e R2_ACCESS_KEY_ID -e R2_SECRET_ACCESS_KEY \
-            -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e NETWORK_MODE -e TAILSCALE_EXIT_NODE \
+            -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e NETWORK_MODE -e TAILSCALE_EXIT_NODE -e VIDEO_DATA_DIR \
             shared-video-transcriber:ci session-check
       - name: Finish the profile check's exit node stage
         if: always()
-        run: sudo tailscale set --exit-node= || true
+        run: |
+          sudo tailscale set --exit-node= || true
+          sudo rm -rf /tmp/douyin-check-data 2>/dev/null || true
   acceptance:
     if: github.event_name == 'push' && vars.DOUYIN_TEST_URL != ''
     uses: ./.github/workflows/transcribe.yml

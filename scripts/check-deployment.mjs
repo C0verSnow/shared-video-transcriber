@@ -1,4 +1,22 @@
 import { spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+async function retry(label, fn, attempts = 3) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts) {
+        console.error(`${label}失败，准备重试（第 ${attempt}/${attempts} 次）`);
+        await sleep(3000);
+      }
+    }
+  }
+  throw lastError;
+}
+
 const status = spawnSync('tailscale', ['status','--json'], { encoding: 'utf8' });
 if (status.status) throw Error('Tailscale 状态不可读');
 const data = JSON.parse(status.stdout);
@@ -8,10 +26,17 @@ console.log('已核对指定 exit node 在线且获准使用');
 const result = spawnSync('sudo', ['tailscale','set','--exit-node='+process.env.TAILSCALE_EXIT_NODE,'--exit-node-allow-lan-access=false'], { encoding:'utf8' });
 if (result.status) throw Error('无法选择指定出口');
 try {
-  const trace = await fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(20000) }).then(r=>r.text());
+  await sleep(2000);
+  const trace = await retry('大陆出口检查', async () => {
+    const response = await fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(25000) });
+    if (!response.ok) throw Error(`出口检查返回 HTTP ${response.status}`);
+    return await response.text();
+  });
   if (!trace.split('\n').includes('loc=CN')) throw Error('实际公网出口不是中国大陆');
-  const douyin = await fetch('https://www.douyin.com/', { signal: AbortSignal.timeout(20000) });
-  if (!douyin.ok) throw Error('出口无法访问抖音');
+  await retry('抖音连通检查', async () => {
+    const douyin = await fetch('https://www.douyin.com/', { signal: AbortSignal.timeout(25000) });
+    if (!douyin.ok) throw Error('出口无法访问抖音');
+  });
   console.log('实际大陆出口和抖音连通检查通过');
 } finally {
   const reset = spawnSync('sudo', ['tailscale','set','--exit-node='], { encoding:'utf8' });
