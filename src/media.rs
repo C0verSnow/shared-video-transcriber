@@ -425,7 +425,7 @@ pub fn is_aweme_detail_url(url: &str) -> bool {
         .any(|needle| {
             url.find(needle).is_some_and(|idx| {
                 matches!(
-                    url[idx + needle.len()..].as_bytes().first(),
+                    url.as_bytes().get(idx + needle.len()),
                     None | Some(b'/') | Some(b'?')
                 )
             })
