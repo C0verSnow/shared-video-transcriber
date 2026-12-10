@@ -11,7 +11,7 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -226,6 +226,33 @@ pub fn extract_url(text: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
+const TARGET_PAGE_ATTEMPTS: usize = 3;
+const TARGET_PAGE_WAIT: Duration = Duration::from_secs(60);
+const EMBEDDED_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, PartialEq)]
+pub enum AwemeDetailOutcome {
+    Video(Value),
+    Filtered(String),
+    RiskControl(String),
+    ReadError(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PageDiagnostics {
+    pub safe_url: String,
+    pub ready_state: String,
+    pub title: String,
+    pub captcha: bool,
+    pub canonical_url: Option<String>,
+}
+
+enum TargetFetchOutcome {
+    Found(Vec<String>, String),
+    Terminal(anyhow::Error),
+    Retry { next_url: Option<String> },
+}
+
 pub fn verify_login(browser: &mut Browser) -> Result<()> {
     eprintln!("正在打开抖音首页验证登录");
     browser
@@ -235,8 +262,9 @@ pub fn verify_login(browser: &mut Browser) -> Result<()> {
         thread::sleep(Duration::from_secs(2));
         match browser.login_state() {
             Ok(AuthState::Valid) => {
-                // Stop homepage video feed before navigating to the target share link.
+                // Unload homepage feed so autoplay traffic stops competing for exit-node bandwidth.
                 browser.stop_loading();
+                let _ = browser.navigate("about:blank");
                 return Ok(());
             }
             Ok(AuthState::Expired | AuthState::Unknown) => {}
@@ -254,50 +282,10 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
     verify_login(&mut browser)?;
     browser.cdp.call(
         "Network.enable",
-        json!({"maxTotalBufferSize": 20000000,"maxResourceBufferSize":10000000}),
+        json!({"maxTotalBufferSize": 50_000_000, "maxResourceBufferSize": 20_000_000}),
     )?;
     eprintln!("抖音登录有效，正在打开目标视频页面");
-    browser.navigate(source).context("打开目标视频页面失败")?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut requests = HashSet::new();
-    let mut video = None;
-    while Instant::now() < deadline {
-        let Some(event) = browser.cdp.event()? else {
-            continue;
-        };
-        let params = &event["params"];
-        if event["method"] == "Network.responseReceived"
-            && params["response"]["url"]
-                .as_str()
-                .is_some_and(|url| url.contains("/aweme/v1/web/aweme/detail/"))
-        {
-            if let Some(id) = params["requestId"].as_str() {
-                requests.insert(id.to_owned());
-            }
-        }
-        if event["method"] == "Network.loadingFinished"
-            && params["requestId"]
-                .as_str()
-                .is_some_and(|id| requests.contains(id))
-        {
-            if let Some(id) = params["requestId"].as_str() {
-                if let Some(detail) = read_aweme_detail(&mut browser.cdp, id) {
-                    video = Some(detail);
-                    break;
-                }
-            }
-        }
-    }
-    if video.is_none() {
-        let embedded = browser.cdp.call(
-            "Runtime.evaluate",
-            json!({"expression":"window._ROUTER_DATA || null", "returnByValue":true}),
-        )?;
-        video = find_video(&embedded["result"]["value"]);
-    }
-    let detail =
-        video.context("抖音未返回可读取的视频信息，请确认视频可播放，或重新登录完成验证码")?;
-    let (urls, title) = select_video_candidates(&detail)?;
+    let (urls, title) = fetch_video_candidates(&mut browser, source)?;
     let _ = browser.close();
     drop(browser);
     let path = directory.join("source.mp4");
@@ -306,24 +294,400 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
     Ok((path, title))
 }
 
-fn read_aweme_detail(cdp: &mut crate::browser::Cdp, request_id: &str) -> Option<Value> {
-    let response = cdp
-        .call("Network.getResponseBody", json!({"requestId": request_id}))
-        .ok()?;
-    let body = response["body"].as_str()?;
+fn fetch_video_candidates(browser: &mut Browser, source: &str) -> Result<(Vec<String>, String)> {
+    let mut target = source.to_owned();
+    for attempt in 1..=TARGET_PAGE_ATTEMPTS {
+        browser.cdp.clear_events();
+        browser.navigate(&target).context("打开目标视频页面失败")?;
+        match wait_for_video_candidates(browser)? {
+            TargetFetchOutcome::Found(urls, title) => return Ok((urls, title)),
+            TargetFetchOutcome::Terminal(error) => return Err(error),
+            TargetFetchOutcome::Retry { next_url } => {
+                if attempt < TARGET_PAGE_ATTEMPTS {
+                    eprintln!(
+                        "未捕获到视频信息，准备重试打开目标页面（第 {attempt}/{TARGET_PAGE_ATTEMPTS} 次）"
+                    );
+                    browser.stop_loading();
+                    let _ = browser.navigate("about:blank");
+                    if let Some(resolved) = next_url {
+                        target = resolved;
+                    }
+                    thread::sleep(Duration::from_secs(3));
+                }
+            }
+        }
+    }
+    bail!("抖音未返回可读取的视频信息，请确认视频可播放，或重新登录完成验证码")
+}
+
+fn wait_for_video_candidates(browser: &mut Browser) -> Result<TargetFetchOutcome> {
+    let deadline = Instant::now() + TARGET_PAGE_WAIT;
+    let mut last_probe = Instant::now();
+    let mut requests: HashMap<String, i64> = HashMap::new();
+    let mut detail_seen = 0usize;
+    let mut detail_failed = 0usize;
+    let mut detail_risk = false;
+    let mut filter_reason: Option<String> = None;
+
+    while Instant::now() < deadline {
+        if let Some(event) = browser.cdp.event()? {
+            let params = &event["params"];
+            if event["method"] == "Network.responseReceived"
+                && params["response"]["url"]
+                    .as_str()
+                    .is_some_and(is_aweme_detail_url)
+            {
+                if let Some(id) = params["requestId"].as_str() {
+                    let status = params["response"]["status"].as_i64().unwrap_or(0);
+                    requests.insert(id.to_owned(), status);
+                    detail_seen += 1;
+                }
+            }
+            if event["method"] == "Network.loadingFailed" {
+                if let Some(id) = params["requestId"].as_str() {
+                    if requests.remove(id).is_some() {
+                        detail_failed += 1;
+                        let reason = params["errorText"].as_str().unwrap_or("unknown");
+                        eprintln!("aweme/detail 请求失败：{reason}");
+                    }
+                }
+            }
+            if event["method"] == "Network.loadingFinished" {
+                if let Some(id) = params["requestId"].as_str() {
+                    if let Some(status) = requests.remove(id) {
+                        match read_aweme_detail(&mut browser.cdp, id, status) {
+                            AwemeDetailOutcome::Video(detail) => {
+                                return match select_video_candidates(&detail) {
+                                    Ok((urls, title)) => Ok(TargetFetchOutcome::Found(urls, title)),
+                                    Err(error) => Ok(TargetFetchOutcome::Terminal(error)),
+                                };
+                            }
+                            AwemeDetailOutcome::Filtered(reason) => {
+                                eprintln!("抖音返回视频受限（filter_reason={reason}）");
+                                filter_reason = Some(reason);
+                                break;
+                            }
+                            AwemeDetailOutcome::RiskControl(note) => {
+                                detail_risk = true;
+                                eprintln!("aweme/detail 疑似受风控或拒绝（{note}）");
+                            }
+                            AwemeDetailOutcome::ReadError(note) => {
+                                detail_failed += 1;
+                                eprintln!("aweme/detail 响应读取失败（{note}）");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if last_probe.elapsed() >= EMBEDDED_PROBE_INTERVAL {
+            last_probe = Instant::now();
+            if let Some((urls, title)) = extract_embedded_video(browser)? {
+                return Ok(TargetFetchOutcome::Found(urls, title));
+            }
+            let diag = inspect_page_state(browser);
+            if diag.captcha {
+                log_page_diagnostics(&diag, detail_seen, detail_failed, detail_risk);
+                return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
+                    "检测到抖音安全验证页面，请重新运行 Docker login 完成验证"
+                )));
+            }
+        }
+    }
+
+    if let Some((urls, title)) = extract_embedded_video(browser)? {
+        return Ok(TargetFetchOutcome::Found(urls, title));
+    }
+    if let Some((urls, title)) = extract_dom_video(browser)? {
+        eprintln!("已从页面视频元素兜底获取地址");
+        return Ok(TargetFetchOutcome::Found(urls, title));
+    }
+    if let Some(reason) = filter_reason {
+        return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
+            describe_filter_reason(&reason)
+        )));
+    }
+    let diag = inspect_page_state(browser);
+    log_page_diagnostics(&diag, detail_seen, detail_failed, detail_risk);
+    if diag.captcha {
+        return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
+            "检测到抖音安全验证页面，请重新运行 Docker login 完成验证"
+        )));
+    }
+    Ok(TargetFetchOutcome::Retry {
+        next_url: diag.canonical_url,
+    })
+}
+
+pub fn is_aweme_detail_url(url: &str) -> bool {
+    ["/aweme/v1/web/aweme/detail", "/aweme/v2/web/aweme/detail"]
+        .iter()
+        .any(|needle| {
+            url.find(needle).is_some_and(|idx| {
+                matches!(
+                    url[idx + needle.len()..].as_bytes().first(),
+                    None | Some(b'/') | Some(b'?')
+                )
+            })
+        })
+}
+
+fn read_aweme_detail(
+    cdp: &mut crate::browser::Cdp,
+    request_id: &str,
+    status: i64,
+) -> AwemeDetailOutcome {
+    let response = match cdp.call("Network.getResponseBody", json!({"requestId": request_id})) {
+        Ok(value) => value,
+        Err(error) => return AwemeDetailOutcome::ReadError(error.to_string()),
+    };
+    let Some(body) = response["body"].as_str() else {
+        return AwemeDetailOutcome::ReadError(format!("HTTP {status}，缺少响应体字段"));
+    };
     let data = if response["base64Encoded"] == true {
-        base64::engine::general_purpose::STANDARD
-            .decode(body)
-            .ok()?
+        match base64::engine::general_purpose::STANDARD.decode(body) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return AwemeDetailOutcome::ReadError(format!("HTTP {status}，Base64 解码失败"));
+            }
+        }
     } else {
         body.as_bytes().to_vec()
     };
-    let payload: Value = serde_json::from_slice(&data).ok()?;
-    if payload["status_code"] == 0 && payload["aweme_detail"].is_object() {
-        Some(payload["aweme_detail"].clone())
-    } else {
-        None
+    parse_aweme_detail_response(status, &data)
+}
+
+// Distinguish platform filter_detail (deleted/private/story items) from risk control or
+// transient failures, following Evil0ctal/Douyin_TikTok_Download_API and jiji262/douyin-downloader.
+pub fn parse_aweme_detail_response(status: i64, body: &[u8]) -> AwemeDetailOutcome {
+    if matches!(status, 403 | 429) {
+        return AwemeDetailOutcome::RiskControl(format!("HTTP {status}"));
     }
+    if body.is_empty() {
+        return AwemeDetailOutcome::RiskControl(format!("HTTP {status}，空响应体"));
+    }
+    let payload: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => {
+            let preview_len = body.len().min(4096);
+            let preview = String::from_utf8_lossy(&body[..preview_len]);
+            if has_verify_marker(&preview) {
+                return AwemeDetailOutcome::RiskControl(format!("HTTP {status}，返回验证页内容"));
+            }
+            return AwemeDetailOutcome::ReadError(format!("HTTP {status}，非 JSON 响应"));
+        }
+    };
+    if payload["status_code"] == 0 && payload["aweme_detail"].is_object() {
+        return AwemeDetailOutcome::Video(payload["aweme_detail"].clone());
+    }
+    if let Some(reason) = payload["filter_detail"]["filter_reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return AwemeDetailOutcome::Filtered(reason.to_owned());
+    }
+    if let Some(code) = payload["status_code"].as_i64() {
+        if code != 0 {
+            return AwemeDetailOutcome::RiskControl(format!("HTTP {status}，status_code={code}"));
+        }
+        return AwemeDetailOutcome::RiskControl(format!(
+            "HTTP {status}，status_code=0 且缺少 aweme_detail"
+        ));
+    }
+    AwemeDetailOutcome::ReadError(format!("HTTP {status}，缺少 status_code"))
+}
+
+fn describe_filter_reason(reason: &str) -> String {
+    match reason {
+        "core_dep" | "status_delete" | "delete" => {
+            format!("抖音提示视频不存在或已删除（{reason}）")
+        }
+        "status_self_see" | "self_see" | "private" => {
+            format!("抖音提示视频仅作者可见，无法读取（{reason}）")
+        }
+        "story_25_filter" => format!("抖音网页端限制读取此类日常作品（{reason}）"),
+        _ => format!("抖音限制返回该视频信息（{reason}），请确认视频可公开播放"),
+    }
+}
+
+fn extract_embedded_video(browser: &mut Browser) -> Result<Option<(Vec<String>, String)>> {
+    let expression = r#"(()=>{
+        const sources = [];
+        if (window._ROUTER_DATA) sources.push(window._ROUTER_DATA);
+        const render = document.getElementById('RENDER_DATA');
+        if (render && render.textContent) {
+            try { sources.push(JSON.parse(decodeURIComponent(render.textContent.trim()))); } catch (e) {}
+        }
+        return sources;
+    })()"#;
+    let evaluated = match browser.cdp.call(
+        "Runtime.evaluate",
+        json!({"expression": expression, "returnByValue": true}),
+    ) {
+        Ok(value) => value,
+        Err(error) if error.to_string().contains("浏览器连接已中断") => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let Some(detail) = find_video(&evaluated["result"]["value"]) else {
+        return Ok(None);
+    };
+    Ok(select_video_candidates(&detail).ok())
+}
+
+fn extract_dom_video(browser: &mut Browser) -> Result<Option<(Vec<String>, String)>> {
+    let expression = r#"(()=>{
+        const path = location.pathname || '/';
+        if (path === '/' || path === '/discover' || path === '/jingxuan') return null;
+        const urls = [];
+        for (const v of document.querySelectorAll('video')) {
+            if (v.currentSrc) urls.push(v.currentSrc);
+            if (v.src) urls.push(v.src);
+            for (const s of v.querySelectorAll('source')) {
+                if (s.src) urls.push(s.src);
+            }
+        }
+        return { title: document.title || '', urls };
+    })()"#;
+    let evaluated = match browser.cdp.call(
+        "Runtime.evaluate",
+        json!({"expression": expression, "returnByValue": true}),
+    ) {
+        Ok(value) => value,
+        Err(error) if error.to_string().contains("浏览器连接已中断") => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    Ok(parse_dom_video_result(&evaluated["result"]["value"]))
+}
+
+pub fn parse_dom_video_result(value: &Value) -> Option<(Vec<String>, String)> {
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    for item in value["urls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        push_valid_url(item, &mut urls, &mut seen);
+    }
+    if urls.is_empty() {
+        return None;
+    }
+    let raw_title = value["title"].as_str().unwrap_or("").trim();
+    let cleaned = raw_title.strip_suffix("- 抖音").unwrap_or(raw_title).trim();
+    let title = if cleaned.is_empty() {
+        "抖音视频".to_owned()
+    } else {
+        cleaned.to_owned()
+    };
+    Some((urls, title))
+}
+
+fn inspect_page_state(browser: &mut Browser) -> PageDiagnostics {
+    let expression = r#"(()=>{
+        const text = (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : '');
+        const hasCaptchaDom = Boolean(
+            document.querySelector('#captcha_container, .captcha_verify_container, iframe[src*="verify"], iframe[src*="captcha"]')
+        );
+        return {
+            origin: location.origin || '',
+            pathname: location.pathname || '',
+            readyState: document.readyState || '',
+            title: (document.title || '').slice(0, 80),
+            snippet: text,
+            hasCaptchaDom
+        };
+    })()"#;
+    match browser.cdp.call(
+        "Runtime.evaluate",
+        json!({"expression": expression, "returnByValue": true}),
+    ) {
+        Ok(value) => parse_page_diagnostics(&value["result"]["value"]),
+        Err(_) => PageDiagnostics {
+            safe_url: "unknown".into(),
+            ready_state: "unknown".into(),
+            title: String::new(),
+            captcha: false,
+            canonical_url: None,
+        },
+    }
+}
+
+pub fn parse_page_diagnostics(value: &Value) -> PageDiagnostics {
+    let origin = value["origin"].as_str().unwrap_or("").trim();
+    let pathname = value["pathname"].as_str().unwrap_or("").trim();
+    let safe_url = if origin.is_empty() && pathname.is_empty() {
+        "unknown".into()
+    } else {
+        format!("{origin}{pathname}")
+    };
+    let ready_state = value["readyState"]
+        .as_str()
+        .filter(|state| !state.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
+    let title = value["title"]
+        .as_str()
+        .unwrap_or("")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_owned();
+    let snippet = value["snippet"].as_str().unwrap_or("");
+    let captcha = value["hasCaptchaDom"] == true
+        || has_verify_marker(&safe_url)
+        || has_verify_marker(&title)
+        || title.contains("验证码")
+        || has_verify_marker(snippet);
+    let canonical_url = canonical_retry_url(origin, pathname);
+    PageDiagnostics {
+        safe_url,
+        ready_state,
+        title,
+        captcha,
+        canonical_url,
+    }
+}
+
+fn log_page_diagnostics(
+    diag: &PageDiagnostics,
+    detail_seen: usize,
+    detail_failed: usize,
+    detail_risk: bool,
+) {
+    eprintln!(
+        "目标页面诊断：url={} readyState={} detail_seen={} detail_failed={} detail_risk={} captcha={}",
+        diag.safe_url, diag.ready_state, detail_seen, detail_failed, detail_risk, diag.captcha
+    );
+}
+
+fn canonical_retry_url(origin: &str, pathname: &str) -> Option<String> {
+    let normalized = pathname.trim_end_matches('/');
+    let rest = normalized
+        .strip_prefix("/video/")
+        .or_else(|| normalized.strip_prefix("/note/"))?;
+    if rest.is_empty() || !rest.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    extract_url(&format!("{origin}{normalized}")).ok()
+}
+
+fn has_verify_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "verify_center",
+        "verify_page",
+        "verifycenter",
+        "slide_verify",
+        "captcha",
+        "安全验证",
+        "滑块验证",
+        "请完成验证",
+        "请完成下列验证",
+        "拖动滑块",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 fn download_video_file(urls: &[String], path: &Path) -> Result<()> {
@@ -378,10 +742,11 @@ fn download_video_file(urls: &[String], path: &Path) -> Result<()> {
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("抖音视频下载失败")))
 }
 
-fn find_video(value: &Value) -> Option<Value> {
+pub fn find_video(value: &Value) -> Option<Value> {
     if value
         .get("video")
-        .is_some_and(|video| video.get("play_addr").is_some())
+        .is_some_and(|video| video.get("play_addr").is_some() || video.get("playAddr").is_some())
+        && select_video_candidates(value).is_ok()
     {
         return Some(value.clone());
     }
@@ -389,6 +754,36 @@ fn find_video(value: &Value) -> Option<Value> {
         Value::Object(items) => items.values().find_map(find_video),
         Value::Array(items) => items.iter().find_map(find_video),
         _ => None,
+    }
+}
+
+fn push_valid_url(value: &str, urls: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let valid = Url::parse(value)
+        .ok()
+        .is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some());
+    if valid && seen.insert(value.to_owned()) {
+        urls.push(value.to_owned());
+    }
+}
+
+fn collect_play_addr_urls(node: &Value, urls: &mut Vec<String>, seen: &mut HashSet<String>) {
+    if let Some(items) = node.as_array() {
+        for item in items {
+            if let Some(src) = item.as_str().or_else(|| item["src"].as_str()) {
+                push_valid_url(src, urls, seen);
+            }
+        }
+        return;
+    }
+    for key in ["url_list", "urlList"] {
+        for value in node[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            push_valid_url(value, urls, seen);
+        }
     }
 }
 
@@ -403,33 +798,32 @@ pub fn select_video_candidates(detail: &Value) -> Result<(Vec<String>, String)> 
     progressive.sort_by_key(|item| item["bit_rate"].as_u64().unwrap_or(0));
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
-    let sources = progressive
-        .first()
-        .map(|item| &item["play_addr"]["url_list"])
-        .into_iter()
-        .chain(std::iter::once(&video["play_addr"]["url_list"]));
-    for addresses in sources {
-        for value in addresses
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let valid = Url::parse(value).ok().is_some_and(|url| {
-                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-            });
-            if valid && seen.insert(value.to_owned()) {
-                urls.push(value.to_owned());
-            }
-        }
+    if let Some(item) = progressive.first() {
+        collect_play_addr_urls(&item["play_addr"], &mut urls, &mut seen);
     }
+    collect_play_addr_urls(&video["play_addr"], &mut urls, &mut seen);
+
+    let mut camel_rates: Vec<_> = video["bitRateList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["format"].as_str().is_none_or(|format| format != "dash"))
+        .collect();
+    camel_rates.sort_by_key(|item| item["bitRate"].as_u64().unwrap_or(0));
+    if let Some(item) = camel_rates.first() {
+        collect_play_addr_urls(&item["playAddr"], &mut urls, &mut seen);
+    }
+    collect_play_addr_urls(&video["playAddr"], &mut urls, &mut seen);
+
     if urls.is_empty() {
         bail!("视频没有可下载的音视频地址");
     }
-    Ok((
-        urls,
-        detail["desc"].as_str().unwrap_or("抖音视频").to_owned(),
-    ))
+    let title = detail["desc"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("抖音视频")
+        .to_owned();
+    Ok((urls, title))
 }
 
 pub fn select_video(detail: &Value) -> Result<(String, String)> {

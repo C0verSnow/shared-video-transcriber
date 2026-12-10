@@ -53,7 +53,8 @@ pub fn deliver() -> Result<()> {
             .take(MAX_ERROR_REASON_CHARS)
             .collect();
         message(&client, &token, &chat, &format!("转文字未完成：{reason}"))?;
-        bail!("没有完成文字稿，已通知 Telegram");
+        eprintln!("没有完成文字稿，已将失败原因通知 Telegram");
+        return Ok(());
     }
     for filename in ["transcript.txt", "transcript.srt", "result.json"] {
         send_document(&client, &token, &chat, &directory.join(filename))?;

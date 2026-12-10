@@ -15,6 +15,8 @@ GitHub 检索后比较：
 | [zibo-chen/newbee-ocr-cli](https://github.com/zibo-chen/newbee-ocr-cli) / [zibo-chen/ocr-rs](https://github.com/zibo-chen/ocr-rs) | 354 stars，近期活跃提交，Apache-2.0 | 固定 v0.2.3 预编译 Linux 二进制，内嵌 PP-OCRv6 tiny 中英多语模型，Rust 通过进程批量调用 `nbocr batch -f jsonl`，保持无 Python 源码树 | v6-tiny 不支持日语专用模式，中文/英文/混合字幕统一走 `chinese`/`english`；模型首次随镜像内置，无需联网下载 |
 | [YaoFANGUK/video-subtitle-extractor](https://github.com/YaoFANGUK/video-subtitle-extractor) | 约 9,791 stars，近期活跃提交，Apache-2.0 | 借鉴其视频按帧率抽帧、过滤低置信度与静止水印、按相似度合并相邻帧生成 SRT 时间轴的设计，结合本项目以纯 Rust 实现 | 原项目依赖 Python 与桌面 GUI，不直接引入 |
 | [tesseract-ocr/tesseract](https://github.com/tesseract-ocr/tesseract) | 约 7.7 万 stars，近期活跃提交，Apache-2.0 | 评估过 Debian 源自带的 tesseract + chi_sim，未采用 | 对短视频彩色描边字体和复杂动态背景识别率明显弱于 PaddleOCR 系列 |
+| [Evil0ctal/Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API) | 约 2.18 万 stars，近期活跃提交，Apache-2.0 | 借鉴其对抖音 `aweme/detail` 响应的细粒度区分（`filter_detail.filter_reason` 对应已删除/私密内容，与 HTTP 403、空响应体、验证码标记等风控场景区分处理），结合本项目以纯 Rust 实现 | 原项目为 Python 服务体系，不直接引入 |
+| [jiji262/douyin-downloader](https://github.com/jiji262/douyin-downloader) | 约 1.28 万 stars，近期活跃提交，MIT | 参考其对抖音网页端 `aweme/detail` 与 `story_25_filter` 受限作品的分析及重试策略，保留本项目真实 Chromium 取流架构 | 原项目依赖 Python CLI，不直接引入 |
 
 完整 Chrome 用户目录是明确需求，所以选择 Chromium，而不是只持久化 Cookie 和 localStorage 的 Obscura；不引入 DrissionPage，避免 Python 依赖。browser.ini 记录本工具实际使用的相对路径和启动配置；恢复后统一由 Rust 映射到当前数据目录。
 

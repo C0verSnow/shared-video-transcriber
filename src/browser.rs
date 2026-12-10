@@ -304,6 +304,10 @@ impl Cdp {
         self.read()
     }
 
+    pub fn clear_events(&mut self) {
+        self.events.clear();
+    }
+
     fn read(&mut self) -> Result<Option<Value>> {
         match self.socket.read() {
             Ok(Message::Text(message)) => Ok(Some(serde_json::from_str(&message)?)),

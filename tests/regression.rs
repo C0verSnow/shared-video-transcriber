@@ -3,8 +3,9 @@ use serde_json::json;
 use shared_video_transcriber::{
     browser::{auth_state, navigate_error, AuthState},
     media::{
-        extract_url, is_non_speech_text, is_silent_pcm_wav, parse_whisper, select_video,
-        select_video_candidates, Segment, TranscribeMode,
+        extract_url, find_video, is_aweme_detail_url, is_non_speech_text, is_silent_pcm_wav,
+        parse_aweme_detail_response, parse_dom_video_result, parse_page_diagnostics, parse_whisper,
+        select_video, select_video_candidates, AwemeDetailOutcome, Segment, TranscribeMode,
     },
     network::{parse_cloudflare_trace_mainland, parse_ipip_mainland},
     ocr::{build_transcript, format_srt, parse_nbocr_jsonl, OcrBox, OcrFrameOutput, OcrRegion},
@@ -390,4 +391,138 @@ fn verifies_mainland_ip_from_ipip_and_cloudflare() {
     .unwrap());
     assert!(parse_cloudflare_trace_mainland("ip=183.24.92.161\nloc=CN\n").unwrap());
     assert!(!parse_cloudflare_trace_mainland("ip=8.8.8.8\nloc=US\n").unwrap());
+}
+
+#[test]
+fn matches_aweme_detail_api_urls_only() {
+    assert!(is_aweme_detail_url(
+        "https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=123"
+    ));
+    assert!(is_aweme_detail_url(
+        "https://www.douyin.com/aweme/v1/web/aweme/detail?aweme_id=123"
+    ));
+    assert!(is_aweme_detail_url(
+        "https://www.douyin.com/aweme/v2/web/aweme/detail/?aweme_id=123"
+    ));
+    assert!(!is_aweme_detail_url(
+        "https://www.douyin.com/aweme/v1/web/aweme/detail_extra/?aweme_id=123"
+    ));
+    assert!(!is_aweme_detail_url(
+        "https://www.douyin.com/aweme/v1/web/aweme/related/?aweme_id=123"
+    ));
+}
+
+#[test]
+fn parses_aweme_detail_outcomes_for_video_filter_and_risk_control() {
+    let ok_body = br#"{"status_code":0,"aweme_detail":{"desc":"ok","video":{}}}"#;
+    assert!(matches!(
+        parse_aweme_detail_response(200, ok_body),
+        AwemeDetailOutcome::Video(_)
+    ));
+    let filtered =
+        br#"{"status_code":0,"aweme_detail":null,"filter_detail":{"filter_reason":"status_self_see"}}"#;
+    assert_eq!(
+        parse_aweme_detail_response(200, filtered),
+        AwemeDetailOutcome::Filtered("status_self_see".into())
+    );
+    assert!(matches!(
+        parse_aweme_detail_response(403, b"forbidden"),
+        AwemeDetailOutcome::RiskControl(_)
+    ));
+    assert!(matches!(
+        parse_aweme_detail_response(200, b""),
+        AwemeDetailOutcome::RiskControl(_)
+    ));
+    assert!(matches!(
+        parse_aweme_detail_response(200, br#"{"status_code":8}"#),
+        AwemeDetailOutcome::RiskControl(_)
+    ));
+}
+
+#[test]
+fn finds_video_from_render_data_camelcase_and_skips_empty_stubs() {
+    let payload = json!([
+        {
+            "desc": "空占位",
+            "video": { "play_addr": { "url_list": [] } }
+        },
+        {
+            "app": {
+                "aweme": {
+                    "desc": "桌面SSR视频",
+                    "video": {
+                        "bitRateList": [
+                            {
+                                "format": "mp4",
+                                "bitRate": 200,
+                                "playAddr": [{"src": "https://cdn.test/ssr-low.mp4"}]
+                            }
+                        ],
+                        "playAddr": [{"src": "https://cdn.test/ssr-fallback.mp4"}]
+                    }
+                }
+            }
+        }
+    ]);
+    let found = find_video(&payload).unwrap();
+    let (urls, title) = select_video_candidates(&found).unwrap();
+    assert_eq!(title, "桌面SSR视频");
+    assert_eq!(
+        urls,
+        vec![
+            "https://cdn.test/ssr-low.mp4",
+            "https://cdn.test/ssr-fallback.mp4"
+        ]
+    );
+}
+
+#[test]
+fn extracts_dom_video_urls_and_ignores_blob_sources() {
+    let dom = json!({
+        "title": "示例标题 - 抖音",
+        "urls": [
+            "blob:https://www.douyin.com/1234",
+            "https://v3-web.douyinvod.com/a.mp4",
+            "https://v3-web.douyinvod.com/a.mp4",
+            "https://v3-web.douyinvod.com/b.mp4"
+        ]
+    });
+    let (urls, title) = parse_dom_video_result(&dom).unwrap();
+    assert_eq!(title, "示例标题");
+    assert_eq!(
+        urls,
+        vec![
+            "https://v3-web.douyinvod.com/a.mp4",
+            "https://v3-web.douyinvod.com/b.mp4"
+        ]
+    );
+    assert!(parse_dom_video_result(&json!({"title": "", "urls": ["blob:https://x/1"]})).is_none());
+}
+
+#[test]
+fn detects_captcha_and_canonical_retry_url_from_page_diagnostics() {
+    let normal = parse_page_diagnostics(&json!({
+        "origin": "https://www.douyin.com",
+        "pathname": "/video/7690563427277802786",
+        "readyState": "complete",
+        "title": "普通视频 - 抖音",
+        "snippet": "如何接收短信验证码教程",
+        "hasCaptchaDom": false
+    }));
+    assert!(!normal.captcha);
+    assert_eq!(
+        normal.canonical_url.as_deref(),
+        Some("https://www.douyin.com/video/7690563427277802786")
+    );
+
+    let captcha = parse_page_diagnostics(&json!({
+        "origin": "https://www.douyin.com",
+        "pathname": "/verify_center",
+        "readyState": "complete",
+        "title": "安全验证",
+        "snippet": "请完成下列验证",
+        "hasCaptchaDom": true
+    }));
+    assert!(captcha.captcha);
+    assert_eq!(captcha.canonical_url, None);
 }
