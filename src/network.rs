@@ -59,7 +59,10 @@ pub fn parse_cloudflare_trace_mainland(body: &str) -> Result<bool> {
 fn verify_mainland_ip(client: &Client) -> Result<()> {
     let probes: [(&str, fn(&str) -> Result<bool>); 2] = [
         ("https://myip.ipip.net/json", parse_ipip_mainland),
-        ("https://www.cloudflare.com/cdn-cgi/trace", parse_cloudflare_trace_mainland),
+        (
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            parse_cloudflare_trace_mainland,
+        ),
     ];
     let mut last_error = None;
     for attempt in 1..=CHECK_ATTEMPTS {
