@@ -17,6 +17,14 @@ async function retry(label, fn, attempts = 3) {
   throw lastError;
 }
 
+function curlGet(url) {
+  const res = spawnSync('curl', ['-4', '-fsS', '--connect-timeout', '20', '--max-time', '25', url], { encoding: 'utf8' });
+  if (res.status || res.error) {
+    throw Error((res.stderr || res.error?.message || `exit ${res.status}`).trim());
+  }
+  return res.stdout;
+}
+
 async function checkMainlandExit() {
   const probes = [
     {
@@ -42,11 +50,9 @@ async function checkMainlandExit() {
     for (const probe of probes) {
       let ok;
       try {
-        const response = await fetch(probe.url, { signal: AbortSignal.timeout(25000) });
-        if (!response.ok) throw Error(`${probe.name} 返回 HTTP ${response.status}`);
-        ok = probe.isMainland(await response.text());
+        ok = probe.isMainland(curlGet(probe.url));
       } catch (error) {
-        console.error(`${probe.name} 探测异常：${error?.cause?.code || error.message}`);
+        console.error(`${probe.name} 探测异常：${error.message}`);
         lastError = error;
         continue;
       }
@@ -75,8 +81,7 @@ try {
   await sleep(2000);
   await checkMainlandExit();
   await retry('抖音连通检查', async () => {
-    const douyin = await fetch('https://www.douyin.com/', { signal: AbortSignal.timeout(25000) });
-    if (!douyin.ok) throw Error('出口无法访问抖音');
+    curlGet('https://www.douyin.com/');
   });
   console.log('实际大陆出口和抖音连通检查通过');
 } finally {
