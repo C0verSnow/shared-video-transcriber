@@ -14,6 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -697,6 +698,7 @@ fn download_video_file(urls: &[String], path: &Path) -> Result<()> {
         .checked_mul(1048576)
         .context("下载大小设置过大")?;
     let client = Client::builder()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(300))
         .build()?;

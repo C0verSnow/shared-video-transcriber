@@ -1,7 +1,13 @@
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::{Client, Response};
 use serde_json::Value;
-use std::{env, net::IpAddr, process::Command, thread, time::Duration};
+use std::{
+    env,
+    net::{IpAddr, Ipv4Addr},
+    process::Command,
+    thread,
+    time::Duration,
+};
 
 const CHECK_ATTEMPTS: usize = 3;
 
@@ -21,6 +27,7 @@ fn check_tailscale() -> Result<()> {
     verify_exit_node_ready(&expected)?;
     let client = Client::builder()
         .no_proxy()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(25))
         .build()?;
@@ -81,6 +88,7 @@ fn verify_mainland_ip(client: &Client) -> Result<()> {
                     Err(error) => last_error = Some(error),
                 },
                 Err(error) => {
+                    eprintln!("出口探测异常（{url}）：{error}");
                     last_error = Some(anyhow::Error::new(error).context("无法检查实际出口"));
                 }
             }
