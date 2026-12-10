@@ -375,6 +375,9 @@ fn wait_for_video_candidates(browser: &mut Browser) -> Result<TargetFetchOutcome
                             AwemeDetailOutcome::ReadError(note) => {
                                 detail_failed += 1;
                                 eprintln!("aweme/detail 响应读取失败（{note}）");
+                                if let Some((urls, title)) = extract_embedded_video(browser)? {
+                                    return Ok(TargetFetchOutcome::Found(urls, title));
+                                }
                             }
                         }
                     }
