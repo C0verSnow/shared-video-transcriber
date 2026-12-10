@@ -807,7 +807,11 @@ pub fn select_video_candidates(detail: &Value) -> Result<(Vec<String>, String)> 
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|item| item["format"].as_str().is_none_or(|format| format != "dash"))
+        .filter(|item| {
+            item["format"]
+                .as_str()
+                .is_none_or(|format| format != "dash")
+        })
         .collect();
     camel_rates.sort_by_key(|item| item["bitRate"].as_u64().unwrap_or(0));
     if let Some(item) = camel_rates.first() {
