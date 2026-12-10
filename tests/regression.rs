@@ -1,11 +1,12 @@
 use age::x25519;
 use serde_json::json;
 use shared_video_transcriber::{
-    browser::{auth_state, AuthState},
+    browser::{auth_state, navigate_error, AuthState},
     media::{
-        extract_url, is_non_speech_text, is_silent_pcm_wav, parse_whisper, select_video, Segment,
-        TranscribeMode,
+        extract_url, is_non_speech_text, is_silent_pcm_wav, parse_whisper, select_video,
+        select_video_candidates, Segment, TranscribeMode,
     },
+    network::{parse_cloudflare_trace_mainland, parse_ipip_mainland},
     ocr::{build_transcript, format_srt, parse_nbocr_jsonl, OcrBox, OcrFrameOutput, OcrRegion},
     profile::{decrypt_archive, encrypt_archive},
 };
@@ -327,4 +328,66 @@ fn ocr_suppresses_repeated_chapter_header_across_frames() {
         "第一幕·认知博弈 先搞清楚一件事"
     );
     assert_eq!(transcript.segments[1].text, "面试官不是裁判");
+}
+
+#[test]
+fn detects_cdp_navigation_errors() {
+    assert_eq!(navigate_error(&json!({"frameId": "1"})), None);
+    assert_eq!(
+        navigate_error(&json!({"frameId": "1", "errorText": "  "})),
+        None
+    );
+    assert_eq!(
+        navigate_error(&json!({"frameId": "1", "errorText": "net::ERR_TIMED_OUT"})),
+        Some("net::ERR_TIMED_OUT")
+    );
+}
+
+#[test]
+fn collects_deduplicated_video_mirror_candidates() {
+    let value = json!({
+        "desc": "多线路测试",
+        "video": {
+            "bit_rate": [
+                {
+                    "format": "mp4",
+                    "bit_rate": 100,
+                    "play_addr": {
+                        "url_list": ["https://a.test/1.mp4", "https://b.test/1.mp4"]
+                    }
+                }
+            ],
+            "play_addr": {
+                "url_list": ["https://b.test/1.mp4", "https://c.test/2.mp4"]
+            }
+        }
+    });
+    let (urls, title) = select_video_candidates(&value).unwrap();
+    assert_eq!(title, "多线路测试");
+    assert_eq!(
+        urls,
+        vec![
+            "https://a.test/1.mp4",
+            "https://b.test/1.mp4",
+            "https://c.test/2.mp4"
+        ]
+    );
+}
+
+#[test]
+fn verifies_mainland_ip_from_ipip_and_cloudflare() {
+    assert!(parse_ipip_mainland(
+        r#"{"ret":"ok","data":{"ip":"183.24.92.161","location":["中国","广东","广州","","电信"]}}"#
+    )
+    .unwrap());
+    assert!(!parse_ipip_mainland(
+        r#"{"ret":"ok","data":{"ip":"1.2.3.4","location":["中国","香港","","",""]}}"#
+    )
+    .unwrap());
+    assert!(!parse_ipip_mainland(
+        r#"{"ret":"ok","data":{"ip":"8.8.8.8","location":["美国","加利福尼亚","","",""]}}"#
+    )
+    .unwrap());
+    assert!(parse_cloudflare_trace_mainland("ip=183.24.92.161\nloc=CN\n").unwrap());
+    assert!(!parse_cloudflare_trace_mainland("ip=8.8.8.8\nloc=US\n").unwrap());
 }

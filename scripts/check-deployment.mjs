@@ -1,17 +1,88 @@
 import { spawnSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+async function retry(label, fn, attempts = 3) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts) {
+        console.error(`${label}失败，准备重试（第 ${attempt}/${attempts} 次）`);
+        await sleep(3000);
+      }
+    }
+  }
+  throw lastError;
+}
+
+function curlGet(url) {
+  const res = spawnSync('curl', ['-4', '-fsS', '--connect-timeout', '20', '--max-time', '25', url], { encoding: 'utf8' });
+  if (res.status || res.error) {
+    throw Error((res.stderr || res.error?.message || `exit ${res.status}`).trim());
+  }
+  return res.stdout;
+}
+
+async function checkMainlandExit() {
+  const probes = [
+    {
+      name: 'ipip',
+      url: 'https://myip.ipip.net/json',
+      isMainland: text => {
+        const payload = JSON.parse(text);
+        if (payload?.ret !== 'ok' || !payload?.data?.ip || !Array.isArray(payload?.data?.location)) {
+          throw Error('ipip 出口检查响应异常');
+        }
+        const [country, region] = payload.data.location;
+        return country === '中国' && !['香港', '澳门', '台湾'].includes(region);
+      },
+    },
+    {
+      name: 'cloudflare',
+      url: 'https://www.cloudflare.com/cdn-cgi/trace',
+      isMainland: text => text.split('\n').includes('loc=CN'),
+    },
+  ];
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (const probe of probes) {
+      let ok;
+      try {
+        ok = probe.isMainland(curlGet(probe.url));
+      } catch (error) {
+        console.error(`${probe.name} 探测异常：${error.message}`);
+        lastError = error;
+        continue;
+      }
+      if (!ok) throw Error('实际公网出口不是中国大陆');
+      return;
+    }
+    if (attempt < 3) {
+      console.error(`大陆出口检查失败，准备重试（第 ${attempt}/3 次）`);
+      spawnSync('tailscale', ['ping', '--c=2', '--timeout=10s', '--until-direct=false', process.env.TAILSCALE_EXIT_NODE], { stdio: 'inherit' });
+      await sleep(3000);
+    }
+  }
+  throw lastError || Error('无法检查实际公网出口');
+}
+
 const status = spawnSync('tailscale', ['status','--json'], { encoding: 'utf8' });
 if (status.status) throw Error('Tailscale 状态不可读');
 const data = JSON.parse(status.stdout);
 const peer = Object.values(data.Peer || {}).find(item => item.HostName === process.env.TAILSCALE_EXIT_NODE);
 if (!peer?.Online || !peer.ExitNodeOption) throw Error('指定出口没有在线或未获准提供公网出口');
 console.log('已核对指定 exit node 在线且获准使用');
+spawnSync('tailscale', ['ping', '--c=3', '--timeout=10s', '--until-direct=false', process.env.TAILSCALE_EXIT_NODE], { stdio: 'inherit' });
 const result = spawnSync('sudo', ['tailscale','set','--exit-node='+process.env.TAILSCALE_EXIT_NODE,'--exit-node-allow-lan-access=false'], { encoding:'utf8' });
 if (result.status) throw Error('无法选择指定出口');
 try {
-  const trace = await fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(20000) }).then(r=>r.text());
-  if (!trace.split('\n').includes('loc=CN')) throw Error('实际公网出口不是中国大陆');
-  const douyin = await fetch('https://www.douyin.com/', { signal: AbortSignal.timeout(20000) });
-  if (!douyin.ok) throw Error('出口无法访问抖音');
+  await sleep(2000);
+  await checkMainlandExit();
+  await retry('抖音连通检查', async () => {
+    curlGet('https://www.douyin.com/');
+  });
   console.log('实际大陆出口和抖音连通检查通过');
 } finally {
   const reset = spawnSync('sudo', ['tailscale','set','--exit-node='], { encoding:'utf8' });

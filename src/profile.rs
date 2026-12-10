@@ -9,10 +9,13 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Write},
     path::Path,
+    thread,
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
+
+const R2_ATTEMPTS: usize = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Pointer {
@@ -44,6 +47,7 @@ impl Store {
                 required("R2_SECRET_ACCESS_KEY")?,
             ),
             client: Client::builder()
+                .connect_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(600))
                 .build()?,
             prefix: std::env::var("R2_PROFILE_PREFIX").unwrap_or_else(|_| "profiles/douyin".into()),
@@ -106,36 +110,11 @@ impl Store {
         if config.profile().exists() {
             bail!("本地已有档案；请更换空的数据目录，避免覆盖现有登录");
         }
-        let key = format!("{}/latest.json", self.prefix);
-        let url = self
-            .bucket
-            .get_object(Some(&self.credentials), &key)
-            .sign(Duration::from_secs(60));
-        let pointer: Pointer = self
-            .client
-            .get(url)
-            .send()
-            .context("R2 版本读取失败")?
-            .error_for_status()
-            .context("没有可恢复的 R2 档案")?
-            .json()
-            .context("R2 版本清单格式不兼容")?;
+        let pointer = self.fetch_pointer()?;
         if pointer.schema != 1 || !pointer.object.starts_with(&format!("{}/", self.prefix)) {
             bail!("R2 档案格式或前缀不匹配");
         }
-        let url = self
-            .bucket
-            .get_object(Some(&self.credentials), &pointer.object)
-            .sign(Duration::from_secs(600));
-        let mut response = self
-            .client
-            .get(url)
-            .send()
-            .context("R2 档案下载失败")?
-            .error_for_status()
-            .context("R2 拒绝下载档案")?;
-        let mut encrypted = NamedTempFile::new_in(&config.data)?;
-        io::copy(&mut response, &mut encrypted)?;
+        let encrypted = self.download_object(&pointer.object, &config.data)?;
         let staging = TempDir::new_in(&config.data)?;
         private_dir(staging.path())?;
         decrypt_archive(encrypted.path(), staging.path(), &self.identity)?;
@@ -147,6 +126,71 @@ impl Store {
         fs::rename(staging.path(), config.profile())?;
         eprintln!("完整档案已恢复；转文字前仍会检查抖音登录是否有效");
         Ok(())
+    }
+
+    fn fetch_pointer(&self) -> Result<Pointer> {
+        let key = format!("{}/latest.json", self.prefix);
+        let mut last_error = None;
+        for attempt in 1..=R2_ATTEMPTS {
+            let url = self
+                .bucket
+                .get_object(Some(&self.credentials), &key)
+                .sign(Duration::from_secs(60));
+            let result = self
+                .client
+                .get(url)
+                .send()
+                .context("R2 版本读取失败")
+                .and_then(|resp| resp.error_for_status().context("没有可恢复的 R2 档案"))
+                .and_then(|resp| resp.json::<Pointer>().context("R2 版本清单格式不兼容"));
+            match result {
+                Ok(pointer) => return Ok(pointer),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < R2_ATTEMPTS {
+                        eprintln!("R2 版本读取失败，准备重试（第 {attempt}/{R2_ATTEMPTS} 次）");
+                        thread::sleep(Duration::from_secs(3));
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("R2 版本读取失败")))
+    }
+
+    fn download_object(&self, object: &str, data_dir: &Path) -> Result<NamedTempFile> {
+        let mut last_error = None;
+        for attempt in 1..=R2_ATTEMPTS {
+            let url = self
+                .bucket
+                .get_object(Some(&self.credentials), object)
+                .sign(Duration::from_secs(600));
+            let response = self
+                .client
+                .get(url)
+                .send()
+                .context("R2 档案下载失败")
+                .and_then(|resp| resp.error_for_status().context("R2 拒绝下载档案"));
+            match response {
+                Ok(mut resp) => {
+                    let mut encrypted = NamedTempFile::new_in(data_dir)?;
+                    match io::copy(&mut resp, &mut encrypted) {
+                        Ok(_) => return Ok(encrypted),
+                        Err(error) => {
+                            let wrapped = anyhow::Error::new(error).context("R2 档案下载中断");
+                            last_error = Some(wrapped);
+                        }
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+            if attempt < R2_ATTEMPTS {
+                eprintln!("R2 档案下载失败，准备重试（第 {attempt}/{R2_ATTEMPTS} 次）");
+                thread::sleep(Duration::from_secs(3));
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("R2 档案下载失败")))
     }
 }
 

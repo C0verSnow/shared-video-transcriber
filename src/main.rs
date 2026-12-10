@@ -96,7 +96,9 @@ fn execute(cli: Cli) -> Result<()> {
         }
         Action::SessionCheck => {
             network::check()?;
-            Store::load()?.restore(&config)?;
+            if !config.profile().exists() {
+                Store::load()?.restore(&config)?;
+            }
             let mut browser = Browser::open(&config, false)?;
             media::verify_login(&mut browser)?;
             browser.close()?;
@@ -193,6 +195,11 @@ fn download_model(config: &Config, size: &str) -> Result<()> {
     io::copy(&mut response, &mut temporary)?;
     File::open(temporary.path())?.sync_all()?;
     temporary.persist(&config.model).context("模型保存失败")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config.model, fs::Permissions::from_mode(0o644))?;
+    }
     eprintln!("模型已保存到 {}", config.model.display());
     Ok(())
 }

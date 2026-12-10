@@ -55,7 +55,7 @@ Worker 密钥通过 Infisical 官方 Cloudflare Secret Sync 分发。`GITHUB_DIS
 
 CI 使用 `.github/workflows/transcribe.yml`。每次从 R2 恢复档案，验证登录后读取抖音页面返回的视频地址，下载音视频并用 FFmpeg 提取 16 kHz 单声道音轨，调用 whisper.cpp 转文字；如果未检测到有效人声（例如纯 BGM 视频），自动用 FFmpeg 抽帧并调用离线 `nbocr` 识别画面字幕、过滤固定水印与常驻标题并按区域去重合并相邻帧。完整 TXT、SRT、JSON 分别发回 Telegram；视频、音轨和抽帧图片仅是中间文件，不作为结果发送。会话和文字稿不上传 GitHub Artifacts，也不放进 Actions 缓存。
 
-Tailscale 使用现有 OAuth 身份和出口 `armbian`；需确认出口在线、获得授权。CI 核对选中设备名称、实际公网地址、中国大陆地区和抖音可达性，不符合就停止。模型和镜像在切换出口前准备。R2 须能经大陆出口访问；抖音处理结束后显式关闭出口，再通过 Runner 默认网络向 Telegram 交付，这两个阶段在 workflow 中分别列出。取流失败不会自动直连重试抖音。GitHub Actions 使用排队式 concurrency，避免同时改同一账号。
+Tailscale 使用现有 OAuth 身份和出口 `armbian`；需确认出口在线、获得授权。CI 在切换出口前通过 Runner 默认网络准备好模型、镜像，并从私有 R2 拉取并解密登录档案（避免经大陆出口慢速下载 R2 并占满隧道）；切入大陆出口后核对选中设备名称、实际公网地址、中国大陆地区和抖音可达性（瞬断会自动重试），不符合就停止；抖音处理结束后显式关闭出口，再通过 Runner 默认网络向 Telegram 交付，任务结束时彻底清理临时档案与结果目录。取流失败不会自动直连重试抖音。GitHub Actions 使用排队式 concurrency，避免同时改同一账号。
 
 新 workflow 必须先合入默认分支，GitHub 才能接受 webhook 的 `workflow_dispatch`。PR review 期间只运行远端回归检查，不宣称生产机器人已经能完成真实抖音转录。
 

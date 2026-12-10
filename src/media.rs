@@ -113,8 +113,8 @@ pub fn transcribe(
                 config, &media, &audio, &directory, &source, &title, language,
             ) {
                 Ok(transcript) => transcript,
-                Err(_) => {
-                    eprintln!("未检测到有效人声，切换为画面字幕 OCR 识别");
+                Err(audio_err) => {
+                    eprintln!("未检测到有效人声（{audio_err}），切换为画面字幕 OCR 识别");
                     crate::ocr::extract_subtitles(
                         config, &media, &directory, &source, &title, language,
                     )
@@ -227,11 +227,23 @@ pub fn extract_url(text: &str) -> Result<String> {
 }
 
 pub fn verify_login(browser: &mut Browser) -> Result<()> {
-    browser.navigate("https://www.douyin.com/")?;
+    eprintln!("正在打开抖音首页验证登录");
+    browser
+        .navigate("https://www.douyin.com/")
+        .context("打开抖音首页失败")?;
     for _ in 0..10 {
         thread::sleep(Duration::from_secs(2));
-        if browser.login_state()? == AuthState::Valid {
-            return Ok(());
+        match browser.login_state() {
+            Ok(AuthState::Valid) => {
+                // Stop homepage video feed before navigating to the target share link.
+                browser.stop_loading();
+                return Ok(());
+            }
+            Ok(AuthState::Expired | AuthState::Unknown) => {}
+            Err(error) if error.to_string().contains("浏览器连接已中断") => {
+                return Err(error)
+            }
+            Err(_) => {}
         }
     }
     bail!("抖音登录已过期或无法确认，请重新运行 Docker login；旧 R2 备份保留")
@@ -244,7 +256,8 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
         "Network.enable",
         json!({"maxTotalBufferSize": 20000000,"maxResourceBufferSize":10000000}),
     )?;
-    browser.navigate(source)?;
+    eprintln!("抖音登录有效，正在打开目标视频页面");
+    browser.navigate(source).context("打开目标视频页面失败")?;
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut requests = HashSet::new();
     let mut video = None;
@@ -267,20 +280,11 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
                 .as_str()
                 .is_some_and(|id| requests.contains(id))
         {
-            let response = browser.cdp.call(
-                "Network.getResponseBody",
-                json!({"requestId":params["requestId"]}),
-            )?;
-            let body = response["body"].as_str().context("抖音没有返回视频信息")?;
-            let data = if response["base64Encoded"] == true {
-                base64::engine::general_purpose::STANDARD.decode(body)?
-            } else {
-                body.as_bytes().to_vec()
-            };
-            let payload: Value = serde_json::from_slice(&data)?;
-            if payload["status_code"] == 0 {
-                video = Some(payload["aweme_detail"].clone());
-                break;
+            if let Some(id) = params["requestId"].as_str() {
+                if let Some(detail) = read_aweme_detail(&mut browser.cdp, id) {
+                    video = Some(detail);
+                    break;
+                }
             }
         }
     }
@@ -293,34 +297,85 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
     }
     let detail =
         video.context("抖音未返回可读取的视频信息，请确认视频可播放，或重新登录完成验证码")?;
-    let (url, title) = select_video(&detail)?;
-    browser.close()?;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?;
-    let mut response = client
-        .get(url)
-        .header("Referer", "https://www.douyin.com/")
-        .header("User-Agent", "Mozilla/5.0")
-        .send()
-        .context("抖音视频下载失败")?
-        .error_for_status()?;
+    let (urls, title) = select_video_candidates(&detail)?;
+    let _ = browser.close();
+    drop(browser);
+    let path = directory.join("source.mp4");
+    eprintln!("已获取视频地址，正在下载视频");
+    download_video_file(&urls, &path)?;
+    Ok((path, title))
+}
+
+fn read_aweme_detail(cdp: &mut crate::browser::Cdp, request_id: &str) -> Option<Value> {
+    let response = cdp
+        .call("Network.getResponseBody", json!({"requestId": request_id}))
+        .ok()?;
+    let body = response["body"].as_str()?;
+    let data = if response["base64Encoded"] == true {
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .ok()?
+    } else {
+        body.as_bytes().to_vec()
+    };
+    let payload: Value = serde_json::from_slice(&data).ok()?;
+    if payload["status_code"] == 0 && payload["aweme_detail"].is_object() {
+        Some(payload["aweme_detail"].clone())
+    } else {
+        None
+    }
+}
+
+fn download_video_file(urls: &[String], path: &Path) -> Result<()> {
     let maximum: u64 = std::env::var("VIDEO_MAX_DOWNLOAD_MB")
         .unwrap_or_else(|_| "2048".into())
         .parse::<u64>()?
         .checked_mul(1048576)
         .context("下载大小设置过大")?;
-    if response.content_length().is_some_and(|size| size > maximum) {
-        bail!("视频超过下载大小上限");
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
+        .build()?;
+    let mut last_error = None;
+    for round in 0..2 {
+        for url in urls {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            let response = client
+                .get(url)
+                .header("Referer", "https://www.douyin.com/")
+                .header("User-Agent", "Mozilla/5.0")
+                .send()
+                .and_then(|resp| resp.error_for_status());
+            let mut response = match response {
+                Ok(resp) => resp,
+                Err(error) => {
+                    last_error = Some(anyhow::Error::new(error).context("抖音视频下载失败"));
+                    continue;
+                }
+            };
+            if response.content_length().is_some_and(|size| size > maximum) {
+                bail!("视频超过下载大小上限");
+            }
+            let mut file = File::create(path)?;
+            match io::copy(&mut response.by_ref().take(maximum + 1), &mut file) {
+                Ok(copied) if copied > maximum => {
+                    let _ = fs::remove_file(path);
+                    bail!("视频超过下载大小上限");
+                }
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    let _ = fs::remove_file(path);
+                    last_error = Some(anyhow::Error::new(error).context("抖音视频下载中断"));
+                }
+            }
+        }
+        if round == 0 {
+            thread::sleep(Duration::from_secs(2));
+        }
     }
-    let path = directory.join("source.mp4");
-    let mut file = File::create(&path)?;
-    let copied = io::copy(&mut response.by_ref().take(maximum + 1), &mut file)?;
-    if copied > maximum {
-        fs::remove_file(&path)?;
-        bail!("视频超过下载大小上限");
-    }
-    Ok((path, title))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("抖音视频下载失败")))
 }
 
 fn find_video(value: &Value) -> Option<Value> {
@@ -337,7 +392,7 @@ fn find_video(value: &Value) -> Option<Value> {
     }
 }
 
-pub fn select_video(detail: &Value) -> Result<(String, String)> {
+pub fn select_video_candidates(detail: &Value) -> Result<(Vec<String>, String)> {
     let video = &detail["video"];
     let mut progressive: Vec<_> = video["bit_rate"]
         .as_array()
@@ -346,25 +401,40 @@ pub fn select_video(detail: &Value) -> Result<(String, String)> {
         .filter(|item| item["format"] == "mp4")
         .collect();
     progressive.sort_by_key(|item| item["bit_rate"].as_u64().unwrap_or(0));
-    let addresses = progressive
+    let mut urls = Vec::new();
+    let mut seen = HashSet::new();
+    let sources = progressive
         .first()
         .map(|item| &item["play_addr"]["url_list"])
-        .unwrap_or(&video["play_addr"]["url_list"]);
-    let url = addresses
-        .as_array()
         .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .find(|value| {
-            Url::parse(value).ok().is_some_and(|url| {
+        .chain(std::iter::once(&video["play_addr"]["url_list"]));
+    for addresses in sources {
+        for value in addresses
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let valid = Url::parse(value).ok().is_some_and(|url| {
                 matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-            })
-        })
-        .context("视频没有可下载的音视频地址")?;
+            });
+            if valid && seen.insert(value.to_owned()) {
+                urls.push(value.to_owned());
+            }
+        }
+    }
+    if urls.is_empty() {
+        bail!("视频没有可下载的音视频地址");
+    }
     Ok((
-        url.to_owned(),
+        urls,
         detail["desc"].as_str().unwrap_or("抖音视频").to_owned(),
     ))
+}
+
+pub fn select_video(detail: &Value) -> Result<(String, String)> {
+    let (mut urls, title) = select_video_candidates(detail)?;
+    Ok((urls.remove(0), title))
 }
 
 #[derive(Deserialize)]

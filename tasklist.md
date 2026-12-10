@@ -18,12 +18,23 @@
 
 ## 问题5及解决模板：多个远端任务并发占用同一 Tailscale 出口导致网络检查超时
 
-- [1796715656] 遇到的问题：`push` 触发的 `configuration` 检查与手动 `workflow_dispatch` 实测同时连接同一 Tailscale 大陆出口，造成短时连接超时和“无法检查实际出口”；通用解决步骤：等 `Rust and Docker checks` 全部跑完后再单独触发 `transcribe.yml` 远端实测，避免并发争抢出口节点。
+- [1796715656] 遇到的问题：`push` 触发的 `configuration` 检查与手动 `workflow_dispatch` 实测同时连接同一 Tailscale 大陆出口，造成短时连接超时和“无法检查实际出口”；通用解决步骤：等 `Rust and Docker checks` 全部跑完后再单独触发 `transcribe.yml` 远端实测，避免并发争抢出口节点，并在出口检查与 `scripts/check-deployment.mjs` 中增加短暂退避重试。
+
+## 问题6及解决模板：经大陆 Tailscale 出口访问 R2 与 CDP `Page.navigate` 20 秒超时
+
+- [1796893262] 遇到的问题：run `48505159410` 中，切换 Tailscale 大陆出口后才去拉取 Cloudflare R2 登录档案耗时 4 分 43 秒（另一轮甚至耗时 6 分 04 秒），紧接着 Chromium 打开抖音页面时 CDP `Page.navigate` 卡超过硬编码的 20 秒且无重试，直接报 `操作未完成：浏览器操作超时：Page.navigate`；此外 `Browser::navigate` 未检查 CDP `errorText`、首页验证后未停掉推荐流加载、视频下载只试首个 CDN 且无重试、出口检查与 Telegram 交付均无重试；通用解决步骤：在 `transcribe.yml` 与 `tests.yml` 中把 R2 档案恢复提前到切换 Tailscale 出口之前（直连 R2 数秒完成，任务结束 `always()` 彻底清理）；把 `Page.navigate` 超时提升到 60 秒、检查 `errorText` 并最多重试 3 次（重试前 `Page.stopLoading`）；登录通过后立即 `stop_loading` 停止首页视频流；为 `aweme/detail` 解析容错、视频多线路镜像下载重试、R2 恢复重试、Tailscale 出口检查重试和 Telegram 交付重试兜底。
+
+## 问题7及解决模板：大陆 Tailscale 出口直连海外 `www.cloudflare.com/cdn-cgi/trace` 或 Node `undici` 10 秒连接超时
+
+- [1796893793] 遇到的问题：run `48014304576`、`48202753718`、`48510491480` 和 `48514406238` 中，通过大陆出口 `armbian` 请求海外 `www.cloudflare.com/cdn-cgi/trace` 或用 Node 内置 `fetch`（固定 10 秒 `connectTimeout` 且尝试 IPv6）频繁报 `UND_ERR_CONNECT_TIMEOUT`；通用解决步骤：切出口前先 `tailscale ping` 预热隧道；出口地区探测改为国内 `https://myip.ipip.net/json` 优先 + `https://www.cloudflare.com/cdn-cgi/trace` 兜底；`scripts/check-deployment.mjs` 改用 `curl -4 --connect-timeout 20 --max-time 25` 规避 Node `undici` 10 秒硬限制与 IPv6 卡死。
+
+## 问题8及解决模板：容器内 `NamedTempFile` 默认 `0600` 权限导致 GitHub Actions 模型缓存保存失败
+
+- [1796895442] 遇到的问题：在 run `48515608493` 中，容器内 `transcriber`（uid 1000）用 `NamedTempFile` 下载并持久化 `/tmp/video-models/ggml-small.bin`，默认权限为 `0600`，任务结束时宿主机 `runner`（uid 1001）执行 `actions/cache@v4` 打包时报 `/usr/bin/tar: Cannot open: Permission denied`，导致模型每次重新下载；通用解决步骤：公开模型文件持久化后显式设置 `0o644` 权限，让宿主机缓存步骤可读。
 
 ## 想做：
 
-- [1796715656] 等待 `Rust and Docker checks` 全部通过后，单独跑一次真实无声抖音视频（`https://v.douyin.com/ILLAEnWXEpE/`）远端实测，确认只发原有 3 个文件且文字去重干净。
-- [1796715656] 全部检查与实测通过后，更新 PR #5 说明、合并 PR #5 并确认 Issue #4 关闭。
+- [1796895442] 等待最终提交的 `Rust and Docker checks`（含 `rust`、`webhook`、`docker`、`configuration`）全绿后，合并 PR #7 并确认 Issue #6 关闭。
 
 ## 做完：
 
@@ -35,7 +46,12 @@
 - [1796692445] 修复 Docker 端到端测试跨 UID 挂载 `/data` 导致的 `Operation not permitted` 问题。
 - [1796692857] 在 `src/media.rs` 新增 `is_silent_pcm_wav` 静音前置检测及单测，解决 `whisper-cli` 纯静音幻觉；Docker OCR 端到端测试与 `https://v.douyin.com/ILLAEnWXEpE/` 首次 OCR 实测（run `47962373093`，166 帧约 20 秒）均通过。
 - [1796695409] 升级 `src/ocr.rs` 为 60% 常驻文本过滤 + 相邻帧同位置区域去重，并补充 `ocr_suppresses_repeated_chapter_header_across_frames` 单元测试。
-- [1796715656] 按用户最新要求彻底移除所有与 `LearnWords` 仓库及豆包大模型整理相关的代码、脚本、密钥、CI 步骤、测试和文档，恢复只发送原 3 个文件（`transcript.txt`、`transcript.srt`、`result.json`）与完成提示，并保留纯本地 OCR 去重优化。
+- [1796715656] 按用户最新要求彻底移除所有与 `LearnWords` 仓库及豆包大模型整理相关的代码、脚本、密钥、CI 步骤、测试和文档，恢复只发送原 3 个文件（`transcript.txt`、`transcript.srt`、`result.json`）与完成提示，并保留纯本地 OCR 去重优化，随后合并 PR #5。
+- [1796893096] 排查 Issue #6 指向的失败运行 `48505159410` 及近期失败运行（`48202753718`、`48014304576`），定位根因：经大陆出口拉取 R2 耗时 4-6 分钟、`Page.navigate` 20 秒超时无重试、出口检查无重试、视频下载仅试单线路等。
+- [1796893262] 在新分支 `fix/issue-6-reliability` 完成 `src/browser.rs`、`src/media.rs`、`src/network.rs`、`src/profile.rs`、`src/telegram.rs`、`src/main.rs`、`scripts/check-deployment.mjs`、`.github/workflows/transcribe.yml`、`.github/workflows/tests.yml`、`tests/regression.rs` 与 `README.md` 的修复并创建 PR #7。
+- [1796893793] 修正全部 `rustfmt` 与 `clippy` 问题，将大陆出口探测升级为 `myip.ipip.net/json` 优先 + `www.cloudflare.com/cdn-cgi/trace` 兜底，PR checks（run `48514414132`）全部通过。
+- [1796895442] 用 Issue #6 原失败链接 `https://v.douyin.com/MQ_Bp9xZCmw/` 跑通 `transcribe.yml` 远端实测（run `48515608493`，总耗时 4 分 09 秒）：R2 直连恢复仅耗时约 7 秒（原 4 分 43 秒）、出口检查 9 秒通过、登录验证 4 秒通过、目标页取流 41 秒成功（证实原 20 秒超时必挂），3 个结果文件成功交付 Telegram。
+- [1796895442] 同步修掉实测日志中发现的 `ggml-small.bin` `0600` 权限导致 `actions/cache@v4` 无法缓存模型的问题，以及 `scripts/check-deployment.mjs` 中 Node `undici` 10 秒连接超时限制。
 
 ## 没做：
 
@@ -45,4 +61,4 @@
 
 ## 在做：
 
-- [1796715656] 按仓库约定先提交整理后的 `tasklist.md`（第 n-1 步），再提交移除 `LearnWords` 与模型整理的代码改动（第 n 步）并推送触发远端 CI 验证。
+- [1796895442] 按仓库约定第 n-1 步提交整理后的 `tasklist.md`，第 n 步提交模型权限与部署检查脚本最终修复，推送并确认 CI 全绿后合并 PR #7 并关闭 Issue #6。
