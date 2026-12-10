@@ -6,6 +6,7 @@ use shared_video_transcriber::{
         extract_url, is_non_speech_text, is_silent_pcm_wav, parse_whisper, select_video,
         select_video_candidates, Segment, TranscribeMode,
     },
+    network::{parse_cloudflare_trace_mainland, parse_ipip_mainland},
     ocr::{build_transcript, format_srt, parse_nbocr_jsonl, OcrBox, OcrFrameOutput, OcrRegion},
     profile::{decrypt_archive, encrypt_archive},
 };
@@ -332,7 +333,10 @@ fn ocr_suppresses_repeated_chapter_header_across_frames() {
 #[test]
 fn detects_cdp_navigation_errors() {
     assert_eq!(navigate_error(&json!({"frameId": "1"})), None);
-    assert_eq!(navigate_error(&json!({"frameId": "1", "errorText": "  "})), None);
+    assert_eq!(
+        navigate_error(&json!({"frameId": "1", "errorText": "  "})),
+        None
+    );
     assert_eq!(
         navigate_error(&json!({"frameId": "1", "errorText": "net::ERR_TIMED_OUT"})),
         Some("net::ERR_TIMED_OUT")
@@ -362,6 +366,28 @@ fn collects_deduplicated_video_mirror_candidates() {
     assert_eq!(title, "多线路测试");
     assert_eq!(
         urls,
-        vec!["https://a.test/1.mp4", "https://b.test/1.mp4", "https://c.test/2.mp4"]
+        vec![
+            "https://a.test/1.mp4",
+            "https://b.test/1.mp4",
+            "https://c.test/2.mp4"
+        ]
     );
+}
+
+#[test]
+fn verifies_mainland_ip_from_ipip_and_cloudflare() {
+    assert!(parse_ipip_mainland(
+        r#"{"ret":"ok","data":{"ip":"183.24.92.161","location":["中国","广东","广州","","电信"]}}"#
+    )
+    .unwrap());
+    assert!(!parse_ipip_mainland(
+        r#"{"ret":"ok","data":{"ip":"1.2.3.4","location":["中国","香港","","",""]}}"#
+    )
+    .unwrap());
+    assert!(!parse_ipip_mainland(
+        r#"{"ret":"ok","data":{"ip":"8.8.8.8","location":["美国","加利福尼亚","","",""]}}"#
+    )
+    .unwrap());
+    assert!(parse_cloudflare_trace_mainland("ip=183.24.92.161\nloc=CN\n").unwrap());
+    assert!(!parse_cloudflare_trace_mainland("ip=8.8.8.8\nloc=US\n").unwrap());
 }

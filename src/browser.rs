@@ -92,11 +92,10 @@ impl Browser {
     pub fn navigate(&mut self, url: &str) -> Result<()> {
         let mut last_error = None;
         for attempt in 1..=NAVIGATE_ATTEMPTS {
-            match self.cdp.call_with_timeout(
-                "Page.navigate",
-                json!({"url": url}),
-                NAVIGATE_TIMEOUT,
-            ) {
+            match self
+                .cdp
+                .call_with_timeout("Page.navigate", json!({"url": url}), NAVIGATE_TIMEOUT)
+            {
                 Ok(result) => {
                     if let Some(error_text) = navigate_error(&result) {
                         last_error = Some(anyhow::anyhow!("页面导航失败：{error_text}"));
@@ -118,7 +117,9 @@ impl Browser {
     }
 
     pub fn stop_loading(&mut self) {
-        let _ = self.cdp.call_with_timeout("Page.stopLoading", json!({}), Duration::from_secs(5));
+        let _ = self
+            .cdp
+            .call_with_timeout("Page.stopLoading", json!({}), Duration::from_secs(5));
     }
 
     pub fn login_state(&mut self) -> Result<AuthState> {

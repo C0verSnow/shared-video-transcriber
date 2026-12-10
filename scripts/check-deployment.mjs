@@ -17,6 +17,49 @@ async function retry(label, fn, attempts = 3) {
   throw lastError;
 }
 
+async function checkMainlandExit() {
+  const probes = [
+    {
+      name: 'ipip',
+      url: 'https://myip.ipip.net/json',
+      isMainland: text => {
+        const payload = JSON.parse(text);
+        if (payload?.ret !== 'ok' || !payload?.data?.ip || !Array.isArray(payload?.data?.location)) {
+          throw Error('ipip 出口检查响应异常');
+        }
+        const [country, region] = payload.data.location;
+        return country === '中国' && !['香港', '澳门', '台湾'].includes(region);
+      },
+    },
+    {
+      name: 'cloudflare',
+      url: 'https://www.cloudflare.com/cdn-cgi/trace',
+      isMainland: text => text.split('\n').includes('loc=CN'),
+    },
+  ];
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (const probe of probes) {
+      let ok;
+      try {
+        const response = await fetch(probe.url, { signal: AbortSignal.timeout(25000) });
+        if (!response.ok) throw Error(`${probe.name} 返回 HTTP ${response.status}`);
+        ok = probe.isMainland(await response.text());
+      } catch (error) {
+        lastError = error;
+        continue;
+      }
+      if (!ok) throw Error('实际公网出口不是中国大陆');
+      return;
+    }
+    if (attempt < 3) {
+      console.error(`大陆出口检查失败，准备重试（第 ${attempt}/3 次）`);
+      await sleep(3000);
+    }
+  }
+  throw lastError || Error('无法检查实际公网出口');
+}
+
 const status = spawnSync('tailscale', ['status','--json'], { encoding: 'utf8' });
 if (status.status) throw Error('Tailscale 状态不可读');
 const data = JSON.parse(status.stdout);
@@ -27,12 +70,7 @@ const result = spawnSync('sudo', ['tailscale','set','--exit-node='+process.env.T
 if (result.status) throw Error('无法选择指定出口');
 try {
   await sleep(2000);
-  const trace = await retry('大陆出口检查', async () => {
-    const response = await fetch('https://www.cloudflare.com/cdn-cgi/trace', { signal: AbortSignal.timeout(25000) });
-    if (!response.ok) throw Error(`出口检查返回 HTTP ${response.status}`);
-    return await response.text();
-  });
-  if (!trace.split('\n').includes('loc=CN')) throw Error('实际公网出口不是中国大陆');
+  await checkMainlandExit();
   await retry('抖音连通检查', async () => {
     const douyin = await fetch('https://www.douyin.com/', { signal: AbortSignal.timeout(25000) });
     if (!douyin.ok) throw Error('出口无法访问抖音');

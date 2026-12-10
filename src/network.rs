@@ -24,24 +24,68 @@ fn check_tailscale() -> Result<()> {
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(25))
         .build()?;
-    let trace = retry_get(
-        &client,
-        "https://www.cloudflare.com/cdn-cgi/trace",
-        "无法检查实际出口",
-    )?
-    .text()
-    .context("出口检查响应读取失败")?;
-    let _address = trace
+    verify_mainland_ip(&client)?;
+    retry_get(&client, "https://www.douyin.com/", "当前出口无法访问抖音")?;
+    eprintln!("Tailscale 出口、地区和抖音连通检查通过");
+    Ok(())
+}
+
+pub fn parse_ipip_mainland(body: &str) -> Result<bool> {
+    let value: Value = serde_json::from_str(body).context("ipip 出口响应格式异常")?;
+    if value["ret"] != "ok" {
+        bail!("ipip 出口检查未返回有效结果");
+    }
+    value["data"]["ip"]
+        .as_str()
+        .context("出口检查没有返回 IP")?
+        .parse::<IpAddr>()?;
+    let location = value["data"]["location"]
+        .as_array()
+        .context("出口检查缺少地区信息")?;
+    let country = location.first().and_then(Value::as_str).unwrap_or("");
+    let region = location.get(1).and_then(Value::as_str).unwrap_or("");
+    Ok(country == "中国" && !matches!(region, "香港" | "澳门" | "台湾"))
+}
+
+pub fn parse_cloudflare_trace_mainland(body: &str) -> Result<bool> {
+    let _address = body
         .lines()
         .find_map(|line| line.strip_prefix("ip="))
         .context("出口检查没有返回 IP")?
         .parse::<IpAddr>()?;
-    if !trace.lines().any(|line| line == "loc=CN") {
-        bail!("实际出口不是中国大陆，停止任务");
+    Ok(body.lines().any(|line| line == "loc=CN"))
+}
+
+fn verify_mainland_ip(client: &Client) -> Result<()> {
+    let probes: [(&str, fn(&str) -> Result<bool>); 2] = [
+        ("https://myip.ipip.net/json", parse_ipip_mainland),
+        ("https://www.cloudflare.com/cdn-cgi/trace", parse_cloudflare_trace_mainland),
+    ];
+    let mut last_error = None;
+    for attempt in 1..=CHECK_ATTEMPTS {
+        for (url, parser) in probes {
+            let response = client
+                .get(url)
+                .send()
+                .and_then(|resp| resp.error_for_status())
+                .and_then(|resp| resp.text());
+            match response {
+                Ok(body) => match parser(&body) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => bail!("实际出口不是中国大陆，停止任务"),
+                    Err(error) => last_error = Some(error),
+                },
+                Err(error) => {
+                    last_error = Some(anyhow::Error::new(error).context("无法检查实际出口"));
+                }
+            }
+        }
+        if attempt < CHECK_ATTEMPTS {
+            eprintln!("无法检查实际出口，准备重试（第 {attempt}/{CHECK_ATTEMPTS} 次）");
+            thread::sleep(Duration::from_secs(3));
+        }
     }
-    retry_get(&client, "https://www.douyin.com/", "当前出口无法访问抖音")?;
-    eprintln!("Tailscale 出口、地区和抖音连通检查通过");
-    Ok(())
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("无法检查实际出口")))
 }
 
 fn verify_exit_node_ready(expected: &str) -> Result<()> {
@@ -56,7 +100,9 @@ fn verify_exit_node_ready(expected: &str) -> Result<()> {
         } else {
             let status: Value = serde_json::from_slice(&output.stdout)?;
             if status["BackendState"] != "Running" || status["ExitNodeStatus"]["Online"] != true {
-                last_error = Some(anyhow::anyhow!("Tailscale 没有选中在线的 exit node，停止任务"));
+                last_error = Some(anyhow::anyhow!(
+                    "Tailscale 没有选中在线的 exit node，停止任务"
+                ));
             } else {
                 let selected = &status["ExitNodeStatus"]["ID"];
                 if !status["Peer"].as_object().is_some_and(|peers| {

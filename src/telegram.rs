@@ -47,7 +47,11 @@ pub fn deliver() -> Result<()> {
     if !directory.join("result.json").is_file() {
         let raw_reason = fs::read_to_string(directory.join("error.txt"))
             .unwrap_or_else(|_| "CI 在获取文字稿前失败，请查看 GitHub Actions".into());
-        let reason: String = raw_reason.trim().chars().take(MAX_ERROR_REASON_CHARS).collect();
+        let reason: String = raw_reason
+            .trim()
+            .chars()
+            .take(MAX_ERROR_REASON_CHARS)
+            .collect();
         message(&client, &token, &chat, &format!("转文字未完成：{reason}"))?;
         bail!("没有完成文字稿，已通知 Telegram");
     }

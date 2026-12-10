@@ -240,7 +240,9 @@ pub fn verify_login(browser: &mut Browser) -> Result<()> {
                 return Ok(());
             }
             Ok(AuthState::Expired | AuthState::Unknown) => {}
-            Err(error) if error.to_string().contains("浏览器连接已中断") => return Err(error),
+            Err(error) if error.to_string().contains("浏览器连接已中断") => {
+                return Err(error)
+            }
             Err(_) => {}
         }
     }
@@ -310,7 +312,9 @@ fn read_aweme_detail(cdp: &mut crate::browser::Cdp, request_id: &str) -> Option<
         .ok()?;
     let body = response["body"].as_str()?;
     let data = if response["base64Encoded"] == true {
-        base64::engine::general_purpose::STANDARD.decode(body).ok()?
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .ok()?
     } else {
         body.as_bytes().to_vec()
     };
