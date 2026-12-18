@@ -49,6 +49,10 @@ test('docker-compose.login.yml uses pinned images and localhost-only bindings', 
   assert.ok(text.includes('--disable-blink-features=AutomationControlled'));
   assert.ok(text.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
   assert.ok(text.includes('https://www.douyin.com/'));
+
+  const sessionSource = fs.readFileSync(path.join(ROOT, 'scripts/docker-session.mjs'), 'utf8');
+  assert.ok(sessionSource.includes("includes('nocaptcha')"));
+  assert.ok(sessionSource.includes('getComputedStyle'));
 });
 
 test('login.mjs parseArgs, loadEnvironment precedence, and stopBrowser guardrails', () => {
