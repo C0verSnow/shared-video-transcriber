@@ -30,10 +30,11 @@ impl Portal {
                 let app = Router::new()
                     .route("/websockify", get(upgrade))
                     .fallback_service(ServeDir::new("/usr/share/novnc"));
-                let listener = match TcpListener::bind("0.0.0.0:6080").await {
+                let bind = std::env::var("PORTAL_BIND").unwrap_or_else(|_| "0.0.0.0:6080".into());
+                let listener = match TcpListener::bind(&bind).await {
                     Ok(listener) => listener,
                     Err(_) => {
-                        eprintln!("登录网页端口 6080 被占用");
+                        eprintln!("登录网页端口 {bind} 被占用");
                         return;
                     }
                 };

@@ -10,6 +10,7 @@ use std::{
 };
 
 const CHECK_ATTEMPTS: usize = 3;
+const PROBE_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
 
 pub fn check() -> Result<()> {
     match env::var("NETWORK_MODE")
@@ -119,9 +120,9 @@ fn verify_exit_node_ready(expected: &str) -> Result<()> {
             } else {
                 let selected = &status["ExitNodeStatus"]["ID"];
                 if !status["Peer"].as_object().is_some_and(|peers| {
-                    peers
-                        .values()
-                        .any(|peer| peer["ID"] == *selected && peer["HostName"] == expected)
+                    peers.values().any(|peer| {
+                        peer["ID"] == *selected && peer_matches_expected(peer, expected)
+                    })
                 }) {
                     bail!("Tailscale 选中的出口不符合 TAILSCALE_EXIT_NODE，停止任务");
                 }
@@ -135,11 +136,24 @@ fn verify_exit_node_ready(expected: &str) -> Result<()> {
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Tailscale 出口状态检查失败")))
 }
 
+fn peer_matches_expected(peer: &Value, expected: &str) -> bool {
+    if peer["HostName"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    {
+        return true;
+    }
+    peer["TailscaleIPs"]
+        .as_array()
+        .is_some_and(|ips| ips.iter().any(|ip| ip.as_str() == Some(expected)))
+}
+
 fn retry_get(client: &Client, url: &str, failure: &str) -> Result<Response> {
     let mut last_error = None;
     for attempt in 1..=CHECK_ATTEMPTS {
         match client
             .get(url)
+            .header("User-Agent", PROBE_USER_AGENT)
             .send()
             .and_then(|response| response.error_for_status())
         {

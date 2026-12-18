@@ -17,8 +17,15 @@ async function retry(label, fn, attempts = 3) {
   throw lastError;
 }
 
-function curlGet(url) {
-  const res = spawnSync('curl', ['-4', '-fsS', '--connect-timeout', '20', '--max-time', '25', url], { encoding: 'utf8' });
+const PROBE_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36';
+
+function curlGet(url, extraHeaders = []) {
+  const args = ['-4', '-fsS', '--connect-timeout', '20', '--max-time', '25'];
+  for (const header of extraHeaders) {
+    args.push('-H', header);
+  }
+  args.push(url);
+  const res = spawnSync('curl', args, { encoding: 'utf8' });
   if (res.status || res.error) {
     throw Error((res.stderr || res.error?.message || `exit ${res.status}`).trim());
   }
@@ -81,18 +88,20 @@ try {
   await sleep(2000);
   await checkMainlandExit();
   await retry('抖音连通检查', async () => {
-    curlGet('https://www.douyin.com/');
+    curlGet('https://www.douyin.com/', [`User-Agent: ${PROBE_UA}`]);
   });
   console.log('实际大陆出口和抖音连通检查通过');
 } finally {
   const reset = spawnSync('sudo', ['tailscale','set','--exit-node='], { encoding:'utf8' });
   if (reset.status) throw Error('无法结束大陆出口阶段');
 }
+const expectedBotUsername = process.env.TELEGRAM_BOT_USERNAME || 'C0verSnow_DouyinText_bot';
 const bot = await fetch(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/getMe`, { signal: AbortSignal.timeout(20000) }).then(r=>r.json());
-if (!bot.ok || bot.result.username !== 'C0verSnow_DouyinText_bot') throw Error('机器人身份检查失败');
-const url = 'https://douyin-transcriber-webhook.f1515xcn.workers.dev/telegram';
+if (!bot.ok || bot.result.username !== expectedBotUsername) throw Error('机器人身份检查失败');
+const url = process.env.WEBHOOK_URL || 'https://douyin-transcriber-webhook.f1515xcn.workers.dev/telegram';
+const adminId = Number((process.env.TELEGRAM_ALLOWED_USER_IDS || '').split(',').map(s=>s.trim()).find(Boolean) || '5909140623');
 const denied = await fetch(url, { method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': 'invalid' }, body: '{}' });
 if (denied.status !== 403) throw Error('线上 webhook 未拒绝错误的 secret');
-const allowed = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json','X-Telegram-Bot-Api-Secret-Token':process.env.TELEGRAM_WEBHOOK_SECRET},body:JSON.stringify({update_id:Date.now(),message:{from:{id:5909140623},chat:{id:5909140623,type:'private'},text:'/start'}}) });
+const allowed = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json','X-Telegram-Bot-Api-Secret-Token':process.env.TELEGRAM_WEBHOOK_SECRET},body:JSON.stringify({update_id:Date.now(),message:{from:{id:adminId},chat:{id:adminId,type:'private'},text:'/start'}}) });
 if (!allowed.ok) throw Error('线上 webhook 授权检查失败');
 console.log('线上 Worker 授权入口和 Telegram 机器人身份检查通过');

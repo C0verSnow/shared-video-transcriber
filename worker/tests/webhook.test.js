@@ -93,3 +93,48 @@ test('only the owner can change the allowlist and CI shares its authorization', 
   await send(7, update.message.text);
   assert.equal(calls.length, count);
 });
+
+test('handles malformed URLs without throwing, supports multi-admin IDs and /start@Bot', async (t) => {
+  assert.equal(douyinUrl('https://douyin.com:bad/1'), null);
+  assert.equal(douyinUrl('https://douyin.com:99999/1'), null);
+  const users = new Map();
+  const object = new TelegramAllowlist({
+    storage: {
+      get: (id) => users.get(id),
+      put: (id, value) => users.set(id, value),
+      delete: (id) => users.delete(id),
+      list: () => users,
+    },
+  });
+  const multiEnv = {
+    ...env,
+    TELEGRAM_ALLOWED_USER_IDS: '42, 99',
+    TELEGRAM_ALLOWLIST: {
+      getByName: () => ({ fetch: (url, options) => object.fetch(new Request(url, options)) }),
+    },
+  };
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    calls.push({ url, body: JSON.parse(body) });
+    return new Response(null, { status: 204 });
+  });
+  const resBad = await worker.fetch(
+    request({ update_id: 124, message: { from: { id: 99 }, chat: { id: 99, type: 'private' }, text: 'https://douyin.com:bad/1' } }),
+    multiEnv,
+  );
+  assert.equal(resBad.status, 200);
+  assert.match(calls.at(-1).body.text, /请发送抖音视频分享链接/);
+
+  const resStart = await worker.fetch(
+    request({ update_id: 125, message: { from: { id: 99 }, chat: { id: 99, type: 'private' }, text: '/start@DouyinBot' } }),
+    multiEnv,
+  );
+  assert.equal(resStart.status, 200);
+  assert.match(calls.at(-1).body.text, /管理员指令/);
+
+  const resAuth = await worker.fetch(
+    request({ chat_id: '99' }, 'test-secret', '/telegram/authorize'),
+    multiEnv,
+  );
+  assert.equal(resAuth.status, 204);
+});

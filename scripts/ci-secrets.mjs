@@ -15,8 +15,11 @@ try {
   const names = ['R2_ENDPOINT','R2_BUCKET','R2_ACCESS_KEY_ID','R2_SECRET_ACCESS_KEY','PROFILE_ENCRYPTION_KEY','R2_PROFILE_PREFIX','TELEGRAM_WEBHOOK_SECRET','TELEGRAM_BOT_TOKEN','TELEGRAM_ALLOWED_USER_IDS','TS_OAUTH_CLIENT_ID','TS_OAUTH_SECRET','TAILSCALE_TAGS','TAILSCALE_EXIT_NODE'];
   for (const row of rows) {
     if (!names.includes(row.secretKey)) continue;
-    console.log(`::add-mask::${row.secretValue}`);
+    const val = String(row.secretValue ?? '');
+    for (const line of val.split(/\r?\n/)) {
+      if (line) console.log(`::add-mask::${line}`);
+    }
     const delimiter = randomUUID();
-    appendFileSync(env.GITHUB_ENV, `${row.secretKey}<<${delimiter}\n${row.secretValue}\n${delimiter}\n`);
+    appendFileSync(env.GITHUB_ENV, `${row.secretKey}<<${delimiter}\n${val}\n${delimiter}\n`);
   }
 } catch (error) { console.error(error.message); process.exitCode = 1; }
