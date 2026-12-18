@@ -123,14 +123,24 @@ fn execute(cli: Cli) -> Result<()> {
         Action::BrowserCheck => {
             let mut browser = Browser::open(&config, false)?;
             browser.navigate("data:text/html,<title>Rust browser check</title>")?;
-            let value = browser.cdp.call("Runtime.evaluate", serde_json::json!({"expression":"({title:document.title,headed:!navigator.userAgent.includes('HeadlessChrome')})", "returnByValue":true}))?;
-            if value["result"]["value"]["title"] != "Rust browser check"
-                || value["result"]["value"]["headed"] != true
+            let value = browser.cdp.call(
+                "Runtime.evaluate",
+                serde_json::json!({
+                    "expression": "({title:document.title,headed:!navigator.userAgent.includes('HeadlessChrome'),webdriver:Boolean(navigator.webdriver),tz:Intl.DateTimeFormat().resolvedOptions().timeZone,lang:navigator.language})",
+                    "returnByValue": true
+                }),
+            )?;
+            let check = &value["result"]["value"];
+            if check["title"] != "Rust browser check"
+                || check["headed"] != true
+                || check["webdriver"] != false
+                || check["tz"] != "Asia/Shanghai"
+                || !check["lang"].as_str().is_some_and(|l| l.starts_with("zh"))
             {
-                bail!("浏览器检查失败");
+                bail!("浏览器环境检查失败：{check}");
             }
             browser.close()?;
-            println!("headed Chromium、CDP 和正常关闭检查通过");
+            println!("headed Chromium、CDP、Asia/Shanghai 时区与中文指纹检查通过");
             Ok(())
         }
         Action::Keygen => unreachable!(),
@@ -165,11 +175,16 @@ fn login(config: &Config) -> Result<()> {
         }
         thread::sleep(Duration::from_secs(3));
     }
+    let browser_version = browser.browser_version.clone();
     browser.close()?;
     if !valid {
         bail!("登录取消、超时或状态未知，未上传档案");
     }
-    profile::write_private(&marker, br#"{"state":"VALID"}"#)?;
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "state": "VALID",
+        "browser_version": browser_version,
+    }))?;
+    profile::write_private(&marker, &payload)?;
     store.upload(config)?;
     fs::remove_dir_all(config.profile())?;
     eprintln!("上传完成，本次本地明文档案已清理；下次任务会从 R2 恢复");

@@ -40,9 +40,13 @@
 
 - [1796905792] 遇到的问题：在 PR #9 的 `configuration` 检查（job `149140800806`）中，同机用 `curl -4` 的 `check-deployment.mjs` 6 秒通过，但随后 `src/network.rs` 的 `reqwest` 探测 `myip.ipip.net/json` 与 `www.cloudflare.com/cdn-cgi/trace` 连续 3 轮均卡满 15 秒连接超时失败（总耗时 102 秒），原因是 `reqwest`/`hyper` 默认无 Happy Eyeballs，对双栈域名先试 IPv6 而在大陆 Tailscale 出口上 IPv6 黑洞丢包；通用解决步骤：在 `src/network.rs` 与 `src/media.rs` 构造 `reqwest::blocking::Client` 时显式加 `.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))` 锁定 IPv4，并在探测失败时打印脱敏的探测 URL 与错误原因。
 
+## 问题11及解决模板：7 天过期 CI 登录镜像与目标视频页风控/高延迟 `readyState=interactive`
+
+- [1797563136] 遇到的问题：Run `49240117872`（链接 `https://v.douyin.com/5rrrLdlaP2Q/`）首页验登录有效，但打开目标视频页 `/video/7708739702790459569` 时受高延迟 DERP 隧道、CI 容器 `UTC`/`en-US` 环境与大陆出口矛盾、QUIC/后台流量阻塞、从 `about:blank` 无 `Referer` 3 秒高频连刷 3 次叠加影响，前两轮卡在 `readyState=interactive detail_seen=0`，第 3 轮命中滑块安全验证；同时旧 `scripts/login.mjs` 依赖 7 天过期的 `amd64` CI artifact `docker-login-image`，超期后本机无法扫码刷新；通用解决步骤：新增借鉴 `LearnWords` / `TGMusic` 的 `docker-compose.login.yml` + `scripts/docker-login.sh` + `scripts/docker-session.mjs`（固定多架构 `linuxserver/chromium` + `node:22-bookworm-slim` + 固定 SHA-256 `age v1.4.0`，零 Python、100% 兼容 Rust R2 `age` 档案，支持 `--verify-url` 同步验目标视频页）；在 `Dockerfile`/`src/browser.rs`/`src/media.rs` 补齐 `Asia/Shanghai` + `zh-CN` + `1440x1000` + 反检测/防 WebRTC 泄漏/禁 QUIC 启动参数、`Referer` 透传、90 秒+45 秒自适应等待、10-15 秒长退避、`iesdouyin.com/share/video/<aweme_id>` 轻量 SSR 通道、`aweme_id` 精准匹配与 `Network.requestWillBeSent` 全链路诊断。
+
 ## 想做：
 
-- [1796905792] 等待最终提交的 `Rust and Docker checks`（`rust`、`webhook`、`docker`、`configuration`）全绿后，合并 PR #9 并确认 Issue #8 自动关闭。
+- [1797563136] 推送 `feat/douyin-docker-login` 分支并跑通远端 CI 基础检查，启动本机 Docker Chromium 引导主人扫码登录并验证 `https://v.douyin.com/5rrrLdlaP2Q/`，上传新加密档案后在 GitHub Actions 跑通 `tests.yml` 与 `transcribe.yml` 实测，合并 PR 并关闭 Issue #10。
 
 ## 做完：
 
@@ -63,7 +67,8 @@
 - [1796903504] 排查 Issue #8 指向的失败运行 `48521561058`（job `149065341167`），在 GitHub 检索并比较 `Evil0ctal/Douyin_TikTok_Download_API`（Apache-2.0）与 `jiji262/douyin-downloader`（MIT）对抖音 `aweme/detail` 风控与 `filter_detail` 分类的处理，向用户用大白话确认 5 项潜在问题并切出 `fix/issue-8-video-extraction` 分支。
 - [1796903504] 完成 `src/browser.rs`、`src/media.rs`、`src/telegram.rs`、`.github/workflows/transcribe.yml`、`tests/regression.rs`、`docs/DESIGN.md` 与 `README.md` 改动并创建 PR #9。
 - [1796905792] 修正 CI 检出的 1 处 `rustfmt` 折行、1 处 `clippy::sliced_string_as_bytes`，并顺带定位修掉 `configuration`（job `149140800806`）中 `reqwest` 未锁 IPv4 导致大陆出口探测卡 IPv6 超时的问题；`Rust and Docker checks`（run `48544015197`）全部通过。
-- [1796905792] 用原失败链接 `https://v.douyin.com/MQ_Bp9xZCmw/` 跑通 `transcribe.yml` 远端实测（run `48545107125`，5 分 17 秒）：488MB Whisper 模型在切 Tailscale 前成功写入缓存（`Cache saved with key: whisper-cpp-v1.9.5-small`），并实证 `aweme/detail` 出现 `No resource with given identifier found` 后被新增的嵌入式 SSR 兜底在 1.5 秒内救回，4.2 秒下完视频并完成转文字与 Telegram 三文件交付。
+- [1796905792] 用原失败链接 `https://v.douyin.com/MQ_Bp9xZCmw/` 跑通 `transcribe.yml` 远端实测（run `48545107125`，5 分 17 秒）：488MB Whisper 模型在切 Tailscale 前成功写入缓存（`Cache saved with key: whisper-cpp-v1.9.5-small`），并实证 `aweme/detail` 出现 `No resource with given identifier found` 后被新增的嵌入式 SSR 兜底在 1.5 秒内救回，4.2 秒下完视频并完成转文字与 Telegram 三文件交付，随后合并 PR #9 并关闭 Issue #8。
+- [1797563136] 排查 Issue #10 指向的失败运行 `49240117872`（链接 `https://v.douyin.com/5rrrLdlaP2Q/`）并结合只读深挖审计与 GitHub 活跃开源项目核对（`C0verSnow/LearnWords`、`C0verSnow/TGMusic`、`linuxserver/docker-chromium`、`FiloSottile/age`、`wujunwei928/parse-video`、`autoscrape-labs/pydoll`），完成本机 Docker Chromium 三容器零 Python 扫码登录方案及全仓 P0/P1/P2 修复与对应测试、文档更新。
 
 ## 没做：
 
@@ -73,4 +78,4 @@
 
 ## 在做：
 
-- [1796905792] 按仓库约定第 n-1 步提交整理后的 `tasklist.md`，第 n 步提交 `ReadError` 时立即触发嵌入式 SSR 兜底的小优化，确认最终 CI 全绿后合并 PR #9 并关闭 Issue #8。
+- [1797563136] 提交 `feat/douyin-docker-login` 分支改动，推送触发远端 CI 验证，并准备启动本机 Docker Chromium 请主人扫码刷新抖音登录档案。

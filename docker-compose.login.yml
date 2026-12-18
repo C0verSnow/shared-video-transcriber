@@ -1,0 +1,49 @@
+# 参考 C0verSnow/LearnWords (https://github.com/C0verSnow/LearnWords/blob/main/docker-compose.login.yml)、
+# C0verSnow/TGMusic (https://github.com/C0verSnow/TGMusic/blob/main/docker-compose.login.yml)
+# 与 linuxserver/docker-chromium (https://github.com/linuxserver/docker-chromium)
+x-node: &node
+  image: node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+  user: "${DOUYIN_UID:-1000}:${DOUYIN_GID:-1000}"
+  working_dir: /app
+  entrypoint: ["node", "/app/scripts/docker-session.mjs"]
+  volumes:
+    - .:/app:ro
+    - ${DOUYIN_STATE_DIR:?Use scripts/docker-login.sh or node scripts/login.mjs}:/state
+    - ${DOUYIN_INI_PATH:?Use scripts/docker-login.sh or node scripts/login.mjs}:/input/browser.ini:ro
+  profiles: [tools]
+
+services:
+  browser:
+    image: ghcr.io/linuxserver/chromium@sha256:ff1b8235e20367c3b660d31892e14428687df75e2d62e274b7d8d40cf5537108
+    shm_size: 1gb
+    ports:
+      - "127.0.0.1:${DOUYIN_LOGIN_PORT:-3000}:3000"
+    environment:
+      PUID: "${DOUYIN_UID:-1000}"
+      PGID: "${DOUYIN_GID:-1000}"
+      TZ: Asia/Shanghai
+      CHROME_CLI: "--no-sandbox --password-store=basic --no-first-run --no-default-browser-check --window-size=1440,1000 --lang=zh-CN --disable-blink-features=AutomationControlled --force-webrtc-ip-handling-policy=disable_non_proxied_udp --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 https://www.douyin.com/"
+    volumes:
+      - ${DOUYIN_STATE_DIR:?Use scripts/docker-login.sh or node scripts/login.mjs}/browser-config:/config
+    stop_grace_period: 40s
+
+  observer:
+    <<: *node
+    network_mode: service:browser
+    environment:
+      HOME: /tmp
+      DOUYIN_LOGIN_TIMEOUT: "${DOUYIN_LOGIN_TIMEOUT:-1800}"
+      DOUYIN_VERIFY_URL: "${DOUYIN_VERIFY_URL:-}"
+    command: [observe]
+
+  uploader:
+    <<: *node
+    environment:
+      HOME: /tmp
+      R2_ENDPOINT: "${R2_ENDPOINT:-}"
+      R2_BUCKET: "${R2_BUCKET:-}"
+      R2_ACCESS_KEY_ID: "${R2_ACCESS_KEY_ID:-}"
+      R2_SECRET_ACCESS_KEY: "${R2_SECRET_ACCESS_KEY:-}"
+      PROFILE_ENCRYPTION_KEY: "${PROFILE_ENCRYPTION_KEY:-}"
+      R2_PROFILE_PREFIX: "${R2_PROFILE_PREFIX:-profiles/douyin}"
+    command: [prepare]

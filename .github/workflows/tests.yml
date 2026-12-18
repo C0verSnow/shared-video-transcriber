@@ -19,9 +19,40 @@ jobs:
             ~/.cargo/git
             target
           key: rust-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Verify Node docker-session age archive decrypts in Rust
+        run: |
+          SVT_VERIFY_KEY="$(cargo run --locked -- keygen)"
+          export SVT_VERIFY_KEY
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import { deriveAgeRecipient, ensureAgeBinaries, packAndEncryptProfile } from "./scripts/docker-session.mjs";
+            const work = "/tmp/svt-interop";
+            fs.rmSync(work, { recursive: true, force: true });
+            const profile = path.join(work, "chromium");
+            fs.mkdirSync(path.join(profile, "Default", "Cache"), { recursive: true });
+            fs.writeFileSync(path.join(profile, "Default", "Cookies"), "interop-cookie-value");
+            fs.writeFileSync(path.join(profile, "Default", "Cache", "entry"), "interop-cache-entry");
+            fs.writeFileSync(path.join(profile, "SingletonLock"), "lock");
+            const { ageBin, ageKeygenBin } = await ensureAgeBinaries(path.join(work, "bin"));
+            const recipient = deriveAgeRecipient(process.env.SVT_VERIFY_KEY, ageKeygenBin);
+            await packAndEncryptProfile({
+              profileDir: profile,
+              iniPath: "config/browser.ini",
+              outputPath: path.join(work, "profile.tar.gz.age"),
+              recipient,
+              ageBin,
+              workDir: work,
+            });
+          '
+          SVT_VERIFY_ARCHIVE=/tmp/svt-interop/profile.tar.gz.age cargo test --locked --test regression decrypts_external_docker_login_archive_compatible_with_rust_restore -- --ignored --exact
+          rm -rf /tmp/svt-interop
       - name: Export generated lock and formatting
         if: always()
         uses: actions/upload-artifact@v4
@@ -41,6 +72,7 @@ jobs:
         with:
           node-version: '22'
       - run: node --test worker/tests/*.test.js
+      - run: node --test tests/docker-login.test.mjs
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -58,7 +90,18 @@ jobs:
         run: |
           docker run --rm shared-video-transcriber:ci --help
           docker compose run --rm --pull never login --help
-          docker run --rm --cap-add=SYS_ADMIN --security-opt seccomp=unconfined shared-video-transcriber:ci browser-check
+          docker run --rm --init --shm-size=1g --cap-add=SYS_ADMIN --security-opt seccomp=unconfined -e TZ=Asia/Shanghai shared-video-transcriber:ci browser-check
+      - name: Verify prebuilt Linux Chromium Docker login GUI and CDP
+        run: |
+          mkdir -m 700 -p /tmp/svt-login-probe/browser-config
+          export DOUYIN_STATE_DIR=/tmp/svt-login-probe
+          export DOUYIN_INI_PATH="$PWD/config/browser.ini"
+          export DOUYIN_UID="$(id -u)"
+          export DOUYIN_GID="$(id -g)"
+          export DOUYIN_LOGIN_PORT=3000
+          trap 'docker compose --project-name ci-login-probe --file docker-compose.login.yml down --remove-orphans || true; rm -rf /tmp/svt-login-probe' EXIT
+          docker compose --project-name ci-login-probe --file docker-compose.login.yml up --detach browser
+          docker compose --project-name ci-login-probe --file docker-compose.login.yml run --rm --no-deps observer probe
       - name: Transcribe real sample audio using the packaged whisper.cpp
         run: |
           mkdir -p /tmp/video-models /tmp/video-input
@@ -151,9 +194,10 @@ jobs:
         run: |
           tailscale ping --c=3 --timeout=10s --until-direct=false "$TAILSCALE_EXIT_NODE" || true
           sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
-          docker run --rm --network host --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
+          docker run --rm --init --shm-size=1g --network host --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
             -v /tmp/douyin-check-data:/work-data \
             -v /var/run/tailscale:/var/run/tailscale:ro -v "$(command -v tailscale):/usr/local/bin/tailscale:ro" \
+            -e TZ=Asia/Shanghai \
             -e R2_ENDPOINT -e R2_BUCKET -e R2_ACCESS_KEY_ID -e R2_SECRET_ACCESS_KEY \
             -e PROFILE_ENCRYPTION_KEY -e R2_PROFILE_PREFIX -e NETWORK_MODE -e TAILSCALE_EXIT_NODE -e VIDEO_DATA_DIR \
             shared-video-transcriber:ci session-check
@@ -167,6 +211,6 @@ jobs:
     uses: ./.github/workflows/transcribe.yml
     with:
       url: ${{ vars.DOUYIN_TEST_URL }}
-      chat_id: '5909140623'
+      chat_id: ${{ vars.TELEGRAM_TEST_CHAT_ID || '5909140623' }}
       request_id: acceptance-${{ github.run_id }}
     secrets: inherit

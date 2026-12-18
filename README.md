@@ -16,15 +16,15 @@ flowchart LR
 
 ## 第一次准备
 
-1. 将 `.env.example` 复制成 `.env`，填写本应用私有 R2 的配置和 `PROFILE_ENCRYPTION_KEY`。密钥来自 `shared-video-transcriber keygen`，格式为 `AGE-SECRET-KEY-...`。真实值应放在 Infisical 共用 Project 的 `dev`、`/douyin-transcriber` 目录。
-2. 本地安装 Docker，创建供容器用户使用的数据目录：`mkdir -p .runtime/docker`。Linux 上确保这个目录属于 UID 1000；macOS Docker Desktop 通常会自动映射权限。
-3. 安装 Node.js 22、GitHub CLI、Infisical CLI，并运行 `node scripts/login.mjs`。脚本从当前分支最后一次成功的远端 CI 下载 Docker 镜像并加载，读取 Infisical 本应用密钥，然后启动登录容器；不会在本地构建。
-4. 打开 http://127.0.0.1:6080/vnc_lite.html 。点击连接，在工具的 Chromium 里亲自登录抖音，完成验证码。
-5. Rust 检查抖音自己的登录接口。确认有效后正常关闭 Chromium，把完整 `browser.ini` 和 `user-data` 归档，使用 age 认证加密后上传私有 R2。上传成功再更新 `latest.json`，旧版本保留；本地明文目录随后清理。
+1. 将 `.env.example` 复制成 `.env`，填写 Infisical 引导信息（或直接填写本应用私有 R2 配置和 `PROFILE_ENCRYPTION_KEY`）。密钥来自 `shared-video-transcriber keygen`，格式为 `AGE-SECRET-KEY-...`。真实值存放在 Infisical 共用 Project 的 `dev`、`/douyin-transcriber` 目录。
+2. 本地安装并启动 Docker（macOS 支持 OrbStack / Docker Desktop）、Node.js 22 和 Infisical CLI（若未直接填明文环境变量）。
+3. 运行 `bash scripts/docker-login.sh`（或 `node scripts/login.mjs`；如需同时复检指定视频链接无安全验证，可附加 `--verify-url https://v.douyin.com/...`）。脚本使用 `docker-compose.login.yml` 固定多架构镜像（`ghcr.io/linuxserver/chromium` + `node:22-bookworm-slim`），先做 R2 连通与 `age` 密钥预检，再启动本机 Linux Chromium 容器，不会在本地编译，也不依赖会过期的 CI 镜像产物。
+4. 打开 http://127.0.0.1:3000 ，直接用抖音 App 扫码登录并完成可能出现的安全验证。
+5. `observer` 容器通过容器内回环 CDP 同时确认抖音 `/aweme/v1/web/user/profile/self/` 返回有效账号且页面无安全验证/验证码拦截（若指定 `--verify-url` 还会打开目标视频页确认无滑块并正常加载），等待 3 秒落盘并二次复检后，宿主机优雅停止整个浏览器容器（校验非 `ExitCode 137` 强杀），再将 `browser.ini` 与完整 `user-data` 打包并经 `age` 认证加密上传私有 R2。上传成功后更新 `latest.json`（旧版本保留），本地明文 `browser-config` 随后清理，加密副本以 `0600` 权限保存在 `.runtime/docker-login/douyin-profile.latest.age`。
 
-完整用户目录包含 Cookie、Local Storage、IndexedDB 和缓存；只排除 `Singleton*` 进程锁。不会读取电脑日常浏览器的档案。容器使用非 root 用户并保留 Chromium 沙箱；Compose 的 `SYS_ADMIN` 和放宽 seccomp 是为沙箱所需的命名空间操作，仅给这个专用容器使用。浏览器调试接口仅监听容器内回环地址，登录网页只映射到宿主 `127.0.0.1`。
+完整用户目录保留 Cookie、Local Storage、IndexedDB 和 `Cache`，排除 `Singleton*` 进程锁、符号链接/Socket 以及可重建的 `GPUCache`/`Code Cache`/`optimization_guide_model_store` 等大缓存目录。不会读取电脑日常浏览器的档案。登录网页仅绑定宿主 `127.0.0.1:3000`，浏览器调试接口 `9222` 仅在容器内部网络共享、不暴露宿主机。
 
-上传失败会保留这次已关闭的本地档案，可用 `node scripts/login.mjs upload` 重试。登录状态未知、过期、取消或浏览器被强杀时，不上传新档案，也不覆盖旧版本。
+上传失败会保留已正常关闭的本地目录，可用 `bash scripts/docker-login.sh --upload-only`（兼容旧参数 `node scripts/login.mjs upload`）重试。登录状态未知、过期、取消、触发验证码未完成或浏览器被强杀时，不上传新档案，也不覆盖旧版本。
 
 ## Telegram 和 CI 配置
 
@@ -55,7 +55,7 @@ Worker 密钥通过 Infisical 官方 Cloudflare Secret Sync 分发。`GITHUB_DIS
 
 CI 使用 `.github/workflows/transcribe.yml`。每次从 R2 恢复档案，验证登录后读取抖音页面返回的视频地址，下载音视频并用 FFmpeg 提取 16 kHz 单声道音轨，调用 whisper.cpp 转文字；如果未检测到有效人声（例如纯 BGM 视频），自动用 FFmpeg 抽帧并调用离线 `nbocr` 识别画面字幕、过滤固定水印与常驻标题并按区域去重合并相邻帧。完整 TXT、SRT、JSON 分别发回 Telegram；视频、音轨和抽帧图片仅是中间文件，不作为结果发送。会话和文字稿不上传 GitHub Artifacts，也不放进 Actions 缓存。
 
-Tailscale 使用现有 OAuth 身份和出口 `armbian`；需确认出口在线、获得授权。CI 在切换出口前通过 Runner 默认网络准备好镜像和模型（并在切出口前立即写入 Actions 缓存，避免后续失败导致重复下载），同时从私有 R2 拉取并解密登录档案（避免经大陆出口慢速下载 R2 并占满隧道）；切入大陆出口后核对选中设备名称、实际公网地址、中国大陆地区和抖音可达性（瞬断会自动重试），不符合就停止；验登录通过后立即卸载首页推荐流再打开目标视频页，取流支持 `aweme/detail`、`window._ROUTER_DATA`、`RENDER_DATA`、页面 `<video>` 兜底与多轮重试，并区分验证码拦截和平台受限原因；抖音处理结束后显式关闭出口，再通过 Runner 默认网络向 Telegram 交付，任务结束时彻底清理临时档案与结果目录。取流失败不会自动直连重试抖音。GitHub Actions 使用排队式 concurrency，避免同时改同一账号。
+Tailscale 使用现有 OAuth 身份和出口 `armbian`；需确认出口在线、获得授权。CI 在切换出口前通过 Runner 默认网络准备好镜像和模型（并在切出口前立即写入 Actions 缓存，避免后续失败导致重复下载），同时从私有 R2 拉取并解密登录档案（避免经大陆出口慢速下载 R2 并占满隧道）；切入大陆出口后核对选中设备名称、实际公网地址、中国大陆地区和抖音可达性（瞬断会自动重试），不符合就停止；取流优先尝试 `iesdouyin.com/share/video/<aweme_id>` 轻量移动端 SSR 通道，若受限或未直接命中则无缝切换至与本地登录容器对齐的 `Asia/Shanghai` + `zh-CN` 有界面 Chromium（含反检测/禁 QUIC/防 WebRTC 泄漏参数、动态端口与 `Referer` 导航、90 秒+45 秒自适应等待、按 `aweme_id` 精准匹配嵌入式数据与多轮退避重试），区分验证码拦截和平台受限原因；抖音处理结束后显式关闭出口，再通过 Runner 默认网络向 Telegram 交付，任务结束时彻底清理临时档案与结果目录。取流失败不会自动直连重试抖音。GitHub Actions 使用排队式 concurrency，避免同时改同一账号。
 
 新 workflow 必须先合入默认分支，GitHub 才能接受 webhook 的 `workflow_dispatch`。PR review 期间只运行远端回归检查，不宣称生产机器人已经能完成真实抖音转录。
 
@@ -83,4 +83,4 @@ shared-video-transcriber telegram-deliver
 
 本地只做代码阅读、语法与差异检查；Rust 编译、测试、Docker 构建、真实 Chromium 与样例音频识别均在 GitHub Actions 运行。详细验收记录见 [tasklist.md](tasklist.md)，来源比较见 [设计说明](docs/DESIGN.md)。
 
-MIT。语音识别基于 [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp)；画面字幕 OCR 基于 [zibo-chen/newbee-ocr-cli](https://github.com/zibo-chen/newbee-ocr-cli)（[zibo-chen/ocr-rs](https://github.com/zibo-chen/ocr-rs)）；登录网页基于 [noVNC](https://github.com/novnc/noVNC)。
+MIT。语音识别基于 [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp)；画面字幕 OCR 基于 [zibo-chen/newbee-ocr-cli](https://github.com/zibo-chen/newbee-ocr-cli)（[zibo-chen/ocr-rs](https://github.com/zibo-chen/ocr-rs)）；Docker 扫码登录基于 [linuxserver/docker-chromium](https://github.com/linuxserver/docker-chromium)、[FiloSottile/age](https://github.com/FiloSottile/age) 与 [C0verSnow/LearnWords](https://github.com/C0verSnow/LearnWords)；轻量移动端取流与隐身参数参考 [wujunwei928/parse-video](https://github.com/wujunwei928/parse-video) 与 [autoscrape-labs/pydoll](https://github.com/autoscrape-labs/pydoll)。

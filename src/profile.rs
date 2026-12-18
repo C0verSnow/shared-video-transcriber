@@ -7,7 +7,8 @@ use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Write},
+    io::{self, BufReader, Seek, SeekFrom, Write},
+    net::{IpAddr, Ipv4Addr},
     path::Path,
     thread,
     time::Duration,
@@ -16,6 +17,23 @@ use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
 
 const R2_ATTEMPTS: usize = 3;
+
+const SKIP_DIR_NAMES: &[&str] = &[
+    "Code Cache",
+    "GPUCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "component_crx_cache",
+    "optimization_guide_model_store",
+    "WasmTtsEngine",
+    "OnDeviceHeadSuggestModel",
+    "Crash Reports",
+    "BrowserMetrics",
+    "Safe Browsing",
+];
 
 #[derive(Serialize, Deserialize)]
 struct Pointer {
@@ -40,6 +58,9 @@ impl Store {
             bail!("R2_ENDPOINT 必须使用 HTTPS");
         }
         let identity = parse_identity(&required("PROFILE_ENCRYPTION_KEY")?)?;
+        let raw_prefix =
+            std::env::var("R2_PROFILE_PREFIX").unwrap_or_else(|_| "profiles/douyin".into());
+        let prefix = normalize_profile_prefix(&raw_prefix)?;
         Ok(Self {
             bucket: Bucket::new(endpoint, UrlStyle::Path, required("R2_BUCKET")?, "auto")?,
             credentials: Credentials::new(
@@ -47,10 +68,11 @@ impl Store {
                 required("R2_SECRET_ACCESS_KEY")?,
             ),
             client: Client::builder()
+                .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
                 .connect_timeout(Duration::from_secs(30))
                 .timeout(Duration::from_secs(600))
                 .build()?,
-            prefix: std::env::var("R2_PROFILE_PREFIX").unwrap_or_else(|_| "profiles/douyin".into()),
+            prefix,
             identity,
         })
     }
@@ -76,34 +98,77 @@ impl Store {
         let encrypted = NamedTempFile::new_in(&config.data)?;
         encrypt_archive(&config.profile(), encrypted.path(), &self.identity)?;
         let object = format!("{}/{}.tar.gz.age", self.prefix, Uuid::new_v4());
-        let file = File::open(encrypted.path())?;
-        let url = self
-            .bucket
-            .put_object(Some(&self.credentials), &object)
-            .sign(Duration::from_secs(600));
-        self.client
-            .put(url)
-            .header("Content-Length", file.metadata()?.len())
-            .body(Body::new(file))
-            .send()
-            .context("R2 档案上传失败；旧版本保留")?
-            .error_for_status()
-            .context("R2 拒绝档案上传；旧版本保留")?;
+        self.put_file_with_retry(&object, encrypted.path())?;
         let pointer = serde_json::to_vec(&Pointer { schema: 1, object })?;
         let key = format!("{}/latest.json", self.prefix);
-        let url = self
-            .bucket
-            .put_object(Some(&self.credentials), &key)
-            .sign(Duration::from_secs(60));
-        self.client
-            .put(url)
-            .body(pointer)
-            .send()
-            .context("R2 最新版本更新失败；旧版本保留")?
-            .error_for_status()
-            .context("R2 拒绝最新版本更新；旧版本保留")?;
+        self.put_bytes_with_retry(&key, &pointer)?;
         eprintln!("完整 browser.ini 和 user-data 已加密上传到 R2（旧版本保留）");
         Ok(())
+    }
+
+    fn put_file_with_retry(&self, object: &str, path: &Path) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 1..=R2_ATTEMPTS {
+            let file = File::open(path)?;
+            let length = file.metadata()?.len();
+            let url = self
+                .bucket
+                .put_object(Some(&self.credentials), object)
+                .sign(Duration::from_secs(600));
+            let result = self
+                .client
+                .put(url)
+                .header("Content-Length", length)
+                .body(Body::new(file))
+                .send()
+                .context("R2 档案上传失败；旧版本保留")
+                .and_then(|resp| {
+                    resp.error_for_status()
+                        .context("R2 拒绝档案上传；旧版本保留")
+                });
+            match result {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < R2_ATTEMPTS {
+                        eprintln!("R2 档案上传失败，准备重试（第 {attempt}/{R2_ATTEMPTS} 次）");
+                        thread::sleep(Duration::from_secs(3));
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("R2 档案上传失败；旧版本保留")))
+    }
+
+    fn put_bytes_with_retry(&self, key: &str, body: &[u8]) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 1..=R2_ATTEMPTS {
+            let url = self
+                .bucket
+                .put_object(Some(&self.credentials), key)
+                .sign(Duration::from_secs(60));
+            let result = self
+                .client
+                .put(url)
+                .body(body.to_vec())
+                .send()
+                .context("R2 最新版本更新失败；旧版本保留")
+                .and_then(|resp| {
+                    resp.error_for_status()
+                        .context("R2 拒绝最新版本更新；旧版本保留")
+                });
+            match result {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < R2_ATTEMPTS {
+                        eprintln!("R2 最新版本更新失败，准备重试（第 {attempt}/{R2_ATTEMPTS} 次）");
+                        thread::sleep(Duration::from_secs(3));
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("R2 最新版本更新失败；旧版本保留")))
     }
 
     pub fn restore(&self, config: &Config) -> Result<()> {
@@ -194,6 +259,14 @@ impl Store {
     }
 }
 
+pub fn normalize_profile_prefix(raw: &str) -> Result<String> {
+    let cleaned = raw.trim().trim_matches('/');
+    if cleaned.is_empty() {
+        bail!("R2_PROFILE_PREFIX 不能为空");
+    }
+    Ok(cleaned.to_owned())
+}
+
 pub fn parse_identity(value: &str) -> Result<x25519::Identity> {
     value.parse().map_err(|_| {
         anyhow::anyhow!("PROFILE_ENCRYPTION_KEY 必须是 age X25519 私钥（AGE-SECRET-KEY- 开头）")
@@ -207,9 +280,23 @@ pub fn encrypt_archive(profile: &Path, output: &Path, identity: &x25519::Identit
     let compressed = GzEncoder::new(encrypted, Compression::default());
     let mut archive = tar::Builder::new(compressed);
     archive.follow_symlinks(false);
-    for entry in walkdir::WalkDir::new(profile).min_depth(1) {
+    let walker = walkdir::WalkDir::new(profile)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            if name.starts_with("Singleton") {
+                return false;
+            }
+            if entry.file_type().is_dir() && SKIP_DIR_NAMES.contains(&name.as_ref()) {
+                return false;
+            }
+            true
+        });
+    for entry in walker {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with("Singleton") {
+        let file_type = entry.file_type();
+        if !file_type.is_file() && !file_type.is_dir() {
             continue;
         }
         let relative = entry.path().strip_prefix(profile)?;
@@ -227,11 +314,18 @@ pub fn decrypt_archive(
     // Authenticate the entire stream before exposing any restored profile, including its tail.
     let decryptor = age::Decryptor::new_buffered(BufReader::new(File::open(input)?))?;
     let mut reader = decryptor.decrypt(std::iter::once(identity as &dyn Identity))?;
-    let mut plaintext = tempfile::tempfile()?;
+    let mut plaintext = tempfile::tempfile_in(destination)?;
     io::copy(&mut reader, &mut plaintext).context("档案认证解密失败，原登录目录未改动")?;
-    use std::io::{Seek, SeekFrom};
     plaintext.seek(SeekFrom::Start(0))?;
-    tar::Archive::new(GzDecoder::new(plaintext)).unpack(destination)?;
+    let mut archive = tar::Archive::new(GzDecoder::new(plaintext));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            bail!("档案包含不支持的非普通文件条目，停止恢复");
+        }
+        entry.unpack_in(destination)?;
+    }
     Ok(())
 }
 

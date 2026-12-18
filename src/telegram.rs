@@ -9,11 +9,18 @@ use std::{fs, path::PathBuf, thread, time::Duration};
 
 const TELEGRAM_ATTEMPTS: usize = 3;
 const MAX_ERROR_REASON_CHARS: usize = 1000;
+const RESULT_ARTIFACTS: &[&str] = &["transcript.txt", "transcript.srt", "result.json", "error.txt"];
 
 pub fn transcribe_job(config: &Config) -> Result<()> {
     let input = required("VIDEO_INPUT")?;
     let directory = PathBuf::from(required("VIDEO_RESULT_DIR")?);
     fs::create_dir_all(&directory)?;
+    for stale in RESULT_ARTIFACTS {
+        let path = directory.join(stale);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
     let mode = match std::env::var("VIDEO_MODE") {
         Ok(value) if !value.trim().is_empty() => media::TranscribeMode::parse(value.trim())?,
         _ => media::TranscribeMode::Auto,
@@ -33,7 +40,7 @@ pub fn transcribe_job(config: &Config) -> Result<()> {
 }
 
 pub fn deliver() -> Result<()> {
-    let chat = required("TELEGRAM_CHAT_ID")?;
+    let chat = required("TELEGRAM_CHAT_ID")?.trim().to_owned();
     let allowed = required("TELEGRAM_ALLOWED_USER_IDS")?;
     if !allowed.split(',').any(|id| id.trim() == chat) {
         bail!("这个 Telegram 聊天未获授权");
@@ -64,6 +71,14 @@ pub fn deliver() -> Result<()> {
     Ok(())
 }
 
+pub fn parse_retry_after(value: &Value) -> Duration {
+    let seconds = value["parameters"]["retry_after"]
+        .as_u64()
+        .map(|s| s.clamp(1, 30))
+        .unwrap_or(2);
+    Duration::from_secs(seconds)
+}
+
 fn send_document(client: &Client, token: &str, chat: &str, path: &std::path::Path) -> Result<()> {
     let mut last_error = None;
     for attempt in 1..=TELEGRAM_ATTEMPTS {
@@ -80,12 +95,16 @@ fn send_document(client: &Client, token: &str, chat: &str, path: &std::path::Pat
                 resp.json::<Value>()
                     .map_err(|_| anyhow::anyhow!("Telegram 文件发送响应异常"))
             });
+        let mut backoff = Duration::from_secs(2);
         match response {
             Ok(value) if value["ok"] == true => return Ok(()),
             Ok(value) => {
                 let code = value["error_code"].as_i64().unwrap_or(0);
                 if code != 429 && code < 500 {
                     bail!("Telegram 拒绝文件发送");
+                }
+                if code == 429 {
+                    backoff = parse_retry_after(&value);
                 }
                 last_error = Some(anyhow::anyhow!("Telegram 文件发送暂时受限"));
             }
@@ -94,7 +113,7 @@ fn send_document(client: &Client, token: &str, chat: &str, path: &std::path::Pat
             }
         }
         if attempt < TELEGRAM_ATTEMPTS {
-            thread::sleep(Duration::from_secs(2));
+            thread::sleep(backoff);
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Telegram 文件发送失败")))
@@ -125,12 +144,16 @@ pub fn message(client: &Client, token: &str, chat: &str, text: &str) -> Result<(
                 resp.json::<Value>()
                     .map_err(|_| anyhow::anyhow!("Telegram 消息响应异常"))
             });
+        let mut backoff = Duration::from_secs(2);
         match response {
             Ok(value) if value["ok"] == true => return Ok(()),
             Ok(value) => {
                 let code = value["error_code"].as_i64().unwrap_or(0);
                 if code != 429 && code < 500 {
                     bail!("Telegram 拒绝发送消息，请先向机器人发送 /start");
+                }
+                if code == 429 {
+                    backoff = parse_retry_after(&value);
                 }
                 last_error = Some(anyhow::anyhow!("Telegram 消息发送暂时受限"));
             }
@@ -139,7 +162,7 @@ pub fn message(client: &Client, token: &str, chat: &str, text: &str) -> Result<(
             }
         }
         if attempt < TELEGRAM_ATTEMPTS {
-            thread::sleep(Duration::from_secs(2));
+            thread::sleep(backoff);
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Telegram 消息发送失败")))

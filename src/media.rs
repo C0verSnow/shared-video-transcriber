@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use regex::Regex;
-use reqwest::blocking::Client;
+use reqwest::{blocking::Client, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -16,12 +16,20 @@ use std::{
     io::{self, Read},
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use url::Url;
 use uuid::Uuid;
+
+const DEFAULT_DESKTOP_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
+const MOBILE_SHARE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1";
+
+const TARGET_PAGE_ATTEMPTS: usize = 2;
+const TARGET_PAGE_WAIT: Duration = Duration::from_secs(90);
+const TARGET_PAGE_EXTEND: Duration = Duration::from_secs(45);
+const EMBEDDED_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 fn default_source_type() -> String {
     "audio".into()
@@ -41,6 +49,48 @@ impl TranscribeMode {
             "audio" => Ok(Self::Audio),
             "ocr" => Ok(Self::Ocr),
             _ => bail!("不支持的识别模式（可选：auto、audio、ocr）"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioFailureKind {
+    NoSpeech,
+    Fatal,
+}
+
+struct AudioFailure {
+    kind: AudioFailureKind,
+    error: anyhow::Error,
+}
+
+pub fn should_fallback_to_ocr(kind: AudioFailureKind) -> bool {
+    kind == AudioFailureKind::NoSpeech
+}
+
+pub fn is_no_speech_ffmpeg_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("does not contain any stream")
+        || lower.contains("stream map")
+        || lower.contains("no audio")
+}
+
+pub struct TempFileGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileGuard {
+    pub fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -91,6 +141,10 @@ pub fn transcribe(
     };
     let directory = config.data.join("jobs").join(Uuid::new_v4().to_string());
     private_dir(&directory)?;
+    let audio = directory.join("audio.wav");
+    let downloaded = directory.join("source.mp4");
+    // Media are intermediate inputs; RAII guard ensures cleanup on both Ok and Err paths.
+    let _cleanup = TempFileGuard::new(vec![audio.clone(), downloaded]);
     let (media, title) = if local {
         (PathBuf::from(&source), "本地音视频".into())
     } else {
@@ -101,21 +155,24 @@ pub fn transcribe(
         eprintln!("检查抖音登录并获取视频");
         download(config, &source, &directory)?
     };
-    let audio = directory.join("audio.wav");
     let transcript = match mode {
         TranscribeMode::Ocr => {
             crate::ocr::extract_subtitles(config, &media, &directory, &source, &title, language)?
         }
         TranscribeMode::Audio => transcribe_audio(
             config, &media, &audio, &directory, &source, &title, language,
-        )?,
+        )
+        .map_err(|failure| failure.error)?,
         TranscribeMode::Auto => {
             match transcribe_audio(
                 config, &media, &audio, &directory, &source, &title, language,
             ) {
                 Ok(transcript) => transcript,
-                Err(audio_err) => {
-                    eprintln!("未检测到有效人声（{audio_err}），切换为画面字幕 OCR 识别");
+                Err(failure) if should_fallback_to_ocr(failure.kind) => {
+                    eprintln!(
+                        "未检测到有效人声（{}），切换为画面字幕 OCR 识别",
+                        failure.error
+                    );
                     crate::ocr::extract_subtitles(
                         config, &media, &directory, &source, &title, language,
                     )
@@ -123,6 +180,7 @@ pub fn transcribe(
                         anyhow::anyhow!("未识别到有效人声，且画面字幕识别未成功：{ocr_err}")
                     })?
                 }
+                Err(failure) => return Err(failure.error),
             }
         }
     };
@@ -130,20 +188,13 @@ pub fn transcribe(
         directory.join("result.json"),
         serde_json::to_vec_pretty(&transcript)?,
     )?;
-    // Media are only intermediate inputs; the original local file is never removed.
-    if audio.exists() {
-        fs::remove_file(audio)?;
-    }
-    let downloaded = directory.join("source.mp4");
-    if downloaded.exists() {
-        fs::remove_file(downloaded)?;
-    }
     Ok(Output {
         directory,
         transcript,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcribe_audio(
     config: &Config,
     media: &Path,
@@ -152,18 +203,42 @@ fn transcribe_audio(
     source: &str,
     title: &str,
     language: &str,
-) -> Result<Transcript> {
+) -> std::result::Result<Transcript, AudioFailure> {
     eprintln!("提取音轨");
-    run(
-        Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-i"])
-            .arg(media)
-            .args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
-            .arg(audio),
-        "提取音轨",
-    )?;
-    if is_silent_pcm_wav(audio)? {
-        bail!("音频轨为静音，未检测到有效人声");
+    let output = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(media)
+        .args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(audio)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("无法启动提取音轨，请检查 ffmpeg 是否安装")
+        .map_err(|error| AudioFailure {
+            kind: AudioFailureKind::Fatal,
+            error,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_no_speech_ffmpeg_error(&stderr) {
+            return Err(AudioFailure {
+                kind: AudioFailureKind::NoSpeech,
+                error: anyhow::anyhow!("视频不包含音轨"),
+            });
+        }
+        return Err(AudioFailure {
+            kind: AudioFailureKind::Fatal,
+            error: anyhow::anyhow!("提取音轨失败（退出码 {:?}）", output.status.code()),
+        });
+    }
+    if is_silent_pcm_wav(audio).map_err(|error| AudioFailure {
+        kind: AudioFailureKind::Fatal,
+        error,
+    })? {
+        return Err(AudioFailure {
+            kind: AudioFailureKind::NoSpeech,
+            error: anyhow::anyhow!("音频轨为静音，未检测到有效人声"),
+        });
     }
     eprintln!("正在转文字");
     let prefix = directory.join("transcript");
@@ -176,9 +251,31 @@ fn transcribe_audio(
             .args(["-l", language, "-oj", "-osrt", "-otxt", "-of"])
             .arg(&prefix),
         "Whisper 语音识别",
-    )?;
-    let value: Value = serde_json::from_reader(File::open(directory.join("transcript.json"))?)?;
-    parse_whisper(&value, source, title)
+    )
+    .map_err(|error| AudioFailure {
+        kind: AudioFailureKind::Fatal,
+        error,
+    })?;
+    let file = File::open(directory.join("transcript.json"))
+        .context("无法读取 Whisper 输出文件")
+        .map_err(|error| AudioFailure {
+            kind: AudioFailureKind::Fatal,
+            error,
+        })?;
+    let value: Value = serde_json::from_reader(file)
+        .context("Whisper JSON 解析失败")
+        .map_err(|error| AudioFailure {
+            kind: AudioFailureKind::Fatal,
+            error,
+        })?;
+    parse_whisper(&value, source, title).map_err(|error| {
+        let kind = if error.to_string().contains("没有识别到语音") {
+            AudioFailureKind::NoSpeech
+        } else {
+            AudioFailureKind::Fatal
+        };
+        AudioFailure { kind, error }
+    })
 }
 
 pub fn extract_url(text: &str) -> Result<String> {
@@ -227,9 +324,179 @@ pub fn extract_url(text: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
-const TARGET_PAGE_ATTEMPTS: usize = 3;
-const TARGET_PAGE_WAIT: Duration = Duration::from_secs(60);
-const EMBEDDED_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+pub fn extract_aweme_id(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    for (key, value) in parsed.query_pairs() {
+        if key == "modal_id" && !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()) {
+            return Some(value.into_owned());
+        }
+    }
+    let normalized = parsed.path().trim_end_matches('/');
+    for prefix in ["/video/", "/note/", "/share/video/", "/share/note/"] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            let candidate = rest.split('/').next().unwrap_or("");
+            if !candidate.is_empty() && candidate.chars().all(|ch| ch.is_ascii_digit()) {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_aweme_id(source: &str) -> Option<String> {
+    if let Some(id) = extract_aweme_id(source) {
+        return Some(id);
+    }
+    let client = Client::builder()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .redirect(redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .ok()?;
+    let mut current = source.to_owned();
+    for _ in 0..3 {
+        let resp = client
+            .get(&current)
+            .header("User-Agent", MOBILE_SHARE_UA)
+            .send()
+            .ok()?;
+        let location = resp.headers().get("location")?.to_str().ok()?;
+        let next = Url::parse(&current)
+            .ok()
+            .and_then(|base| base.join(location).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| location.to_owned());
+        if let Some(id) = extract_aweme_id(&next) {
+            return Some(id);
+        }
+        current = next;
+    }
+    None
+}
+
+pub fn normalize_play_url(url: &str) -> String {
+    url.replace("/playwm/", "/play/").replace("playwm?", "play?")
+}
+
+// Lightweight mobile SSR fallback following wujunwei928/parse-video (MIT):
+// fetch https://www.iesdouyin.com/share/video/<id>/ with mobile Safari UA and parse _ROUTER_DATA.
+pub fn parse_mobile_share_html(html: &str, expected_aweme_id: Option<&str>) -> AwemeDetailOutcome {
+    if has_verify_marker(html) && !html.contains("_ROUTER_DATA") {
+        return AwemeDetailOutcome::RiskControl("移动端分享页返回验证页内容".into());
+    }
+    let Some(json_str) = extract_router_data_json(html) else {
+        return AwemeDetailOutcome::ReadError("移动端分享页未包含 _ROUTER_DATA".into());
+    };
+    let router_data: Value = match serde_json::from_str(&json_str) {
+        Ok(value) => value,
+        Err(_) => return AwemeDetailOutcome::ReadError("_ROUTER_DATA JSON 解析失败".into()),
+    };
+    if let Some(loader) = router_data["loaderData"].as_object() {
+        for value in loader.values() {
+            let info = &value["videoInfoRes"];
+            if !info.is_object() {
+                continue;
+            }
+            if let Some(items) = info["item_list"].as_array() {
+                let picked = expected_aweme_id
+                    .and_then(|id| items.iter().find(|item| node_matches_aweme_id(item, id)))
+                    .or_else(|| {
+                        if expected_aweme_id.is_none() || items.len() == 1 {
+                            items.first()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(item) = picked {
+                    let mut normalized = item.clone();
+                    normalize_video_urls_in_place(&mut normalized);
+                    if select_video_candidates(&normalized).is_ok() {
+                        return AwemeDetailOutcome::Video(normalized);
+                    }
+                }
+            }
+            if let Some(filters) = info["filter_list"].as_array() {
+                for filter in filters {
+                    if let Some(reason) = filter["filter_reason"]
+                        .as_str()
+                        .or_else(|| filter["notice"].as_str())
+                        .or_else(|| filter["detail_msg"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return AwemeDetailOutcome::Filtered(reason.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(mut found) = find_video_by_id(&router_data, expected_aweme_id) {
+        normalize_video_urls_in_place(&mut found);
+        return AwemeDetailOutcome::Video(found);
+    }
+    AwemeDetailOutcome::ReadError("移动端分享页未提取到视频地址".into())
+}
+
+fn extract_router_data_json(html: &str) -> Option<String> {
+    let marker_idx = html.find("window._ROUTER_DATA")?;
+    let after_marker = &html[marker_idx..];
+    let eq_idx = after_marker.find('=')?;
+    let after_eq = &after_marker[eq_idx + 1..];
+    let end_idx = after_eq.find("</script>")?;
+    let trimmed = after_eq[..end_idx].trim().trim_end_matches(';').trim();
+    if trimmed.starts_with('{') {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn normalize_video_urls_in_place(value: &mut Value) {
+    match value {
+        Value::String(text) if text.contains("playwm") => {
+            *text = normalize_play_url(text);
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_video_urls_in_place(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                normalize_video_urls_in_place(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn fetch_mobile_share_video(aweme_id: &str) -> Option<AwemeDetailOutcome> {
+    let client = Client::builder()
+        .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .ok()?;
+    let share_url = format!("https://www.iesdouyin.com/share/video/{aweme_id}/");
+    let response = client
+        .get(&share_url)
+        .header("User-Agent", MOBILE_SHARE_UA)
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .send()
+        .ok()?;
+    let status = response.status().as_u16();
+    if status == 403 || status == 429 {
+        return Some(AwemeDetailOutcome::RiskControl(format!(
+            "移动端分享页返回 HTTP {status}"
+        )));
+    }
+    if !response.status().is_success() {
+        return None;
+    }
+    let html = response.text().ok()?;
+    Some(parse_mobile_share_html(&html, Some(aweme_id)))
+}
 
 #[derive(Debug, PartialEq)]
 pub enum AwemeDetailOutcome {
@@ -237,6 +504,38 @@ pub enum AwemeDetailOutcome {
     Filtered(String),
     RiskControl(String),
     ReadError(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TargetRetryDecision {
+    ExtendWait(Duration),
+    RetryAfter(Duration),
+    Abort,
+}
+
+pub fn decide_target_retry(
+    attempt: usize,
+    max_attempts: usize,
+    ready_state: &str,
+    captcha: bool,
+    detail_risk: bool,
+    in_flight: usize,
+    extended: bool,
+) -> TargetRetryDecision {
+    if captcha {
+        return TargetRetryDecision::Abort;
+    }
+    if !extended && ready_state != "complete" && in_flight > 0 {
+        return TargetRetryDecision::ExtendWait(TARGET_PAGE_EXTEND);
+    }
+    if attempt >= max_attempts {
+        return TargetRetryDecision::Abort;
+    }
+    if detail_risk {
+        TargetRetryDecision::RetryAfter(Duration::from_secs(15))
+    } else {
+        TargetRetryDecision::RetryAfter(Duration::from_secs(10))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -248,10 +547,93 @@ pub struct PageDiagnostics {
     pub canonical_url: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct NetworkTracker {
+    pub doc_request_id: Option<String>,
+    pub doc_status: Option<i64>,
+    pub net_total: usize,
+    pub net_failed: usize,
+    pub in_flight: HashSet<String>,
+    pub detail_requests: HashMap<String, Option<i64>>,
+    pub detail_sent: usize,
+    pub detail_seen: usize,
+    pub detail_failed: usize,
+    pub captcha_net: bool,
+}
+
+impl NetworkTracker {
+    pub fn on_event(&mut self, event: &Value) -> Option<(String, i64)> {
+        let method = event["method"].as_str()?;
+        let params = &event["params"];
+        let id = params["requestId"].as_str();
+        match method {
+            "Network.requestWillBeSent" => {
+                if let Some(req_id) = id {
+                    self.net_total += 1;
+                    self.in_flight.insert(req_id.to_owned());
+                    if params["type"] == "Document" && self.doc_request_id.is_none() {
+                        self.doc_request_id = Some(req_id.to_owned());
+                    }
+                    if let Some(url) = params["request"]["url"].as_str() {
+                        if is_aweme_detail_url(url) {
+                            self.detail_requests.entry(req_id.to_owned()).or_insert(None);
+                            self.detail_sent += 1;
+                        }
+                        if is_verify_network_url(url) {
+                            self.captcha_net = true;
+                        }
+                    }
+                }
+            }
+            "Network.responseReceived" => {
+                if let Some(req_id) = id {
+                    let status = params["response"]["status"].as_i64().unwrap_or(0);
+                    if self.doc_request_id.as_deref() == Some(req_id) {
+                        self.doc_status = Some(status);
+                    }
+                    if let Some(url) = params["response"]["url"].as_str() {
+                        if is_aweme_detail_url(url) {
+                            self.detail_requests.insert(req_id.to_owned(), Some(status));
+                            self.detail_seen += 1;
+                        }
+                        if is_verify_network_url(url) {
+                            self.captcha_net = true;
+                        }
+                    }
+                }
+            }
+            "Network.loadingFailed" => {
+                if let Some(req_id) = id {
+                    self.net_failed += 1;
+                    self.in_flight.remove(req_id);
+                    if self.detail_requests.remove(req_id).is_some() {
+                        self.detail_failed += 1;
+                        let reason = params["errorText"].as_str().unwrap_or("unknown");
+                        eprintln!("aweme/detail 请求失败：{reason}");
+                    }
+                }
+            }
+            "Network.loadingFinished" => {
+                if let Some(req_id) = id {
+                    self.in_flight.remove(req_id);
+                    if let Some(status_opt) = self.detail_requests.remove(req_id) {
+                        return Some((req_id.to_owned(), status_opt.unwrap_or(0)));
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 enum TargetFetchOutcome {
     Found(Vec<String>, String),
     Terminal(anyhow::Error),
-    Retry { next_url: Option<String> },
+    Retry {
+        next_url: Option<String>,
+        backoff: Duration,
+    },
 }
 
 pub fn verify_login(browser: &mut Browser) -> Result<()> {
@@ -261,11 +643,15 @@ pub fn verify_login(browser: &mut Browser) -> Result<()> {
         .context("打开抖音首页失败")?;
     for _ in 0..10 {
         thread::sleep(Duration::from_secs(2));
+        let diag = inspect_page_state(browser);
+        if diag.captcha {
+            bail!("检测到抖音安全验证页面，请重新运行 Docker login 完成验证");
+        }
         match browser.login_state() {
             Ok(AuthState::Valid) => {
-                // Unload homepage feed so autoplay traffic stops competing for exit-node bandwidth.
+                // Brief natural pause before stopping homepage feed; avoid wiping Referer via about:blank.
+                thread::sleep(Duration::from_millis(1500));
                 browser.stop_loading();
-                let _ = browser.navigate("about:blank");
                 return Ok(());
             }
             Ok(AuthState::Expired | AuthState::Unknown) => {}
@@ -279,41 +665,98 @@ pub fn verify_login(browser: &mut Browser) -> Result<()> {
 }
 
 fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf, String)> {
+    let mut expected_id = resolve_aweme_id(source);
+    let mut tried_mobile_id: Option<String> = None;
+    if let Some(ref aweme_id) = expected_id {
+        tried_mobile_id = Some(aweme_id.clone());
+        match fetch_mobile_share_video(aweme_id) {
+            Some(AwemeDetailOutcome::Video(detail)) => {
+                if let Ok((urls, title)) = select_video_candidates(&detail) {
+                    let path = directory.join("source.mp4");
+                    eprintln!("已通过移动端分享页轻量通道获取视频地址，正在下载视频");
+                    download_video_file(&urls, &path, Some(MOBILE_SHARE_UA))?;
+                    return Ok((path, title));
+                }
+            }
+            Some(AwemeDetailOutcome::Filtered(reason)) if is_deleted_filter_reason(&reason) => {
+                bail!("{}", describe_filter_reason(&reason));
+            }
+            Some(AwemeDetailOutcome::Filtered(reason)) => {
+                eprintln!("移动端轻量通道受限（{reason}），切换到已登录 Chromium 桌面页");
+            }
+            Some(AwemeDetailOutcome::RiskControl(note)) => {
+                eprintln!("移动端轻量通道受风控（{note}），切换到已登录 Chromium 桌面页");
+            }
+            _ => {
+                eprintln!("移动端轻量通道未直接取得视频，切换到已登录 Chromium 桌面页");
+            }
+        }
+    }
+
     let mut browser = Browser::open(config, false)?;
     verify_login(&mut browser)?;
+    let ua = browser.user_agent();
     browser.cdp.call(
         "Network.enable",
         json!({"maxTotalBufferSize": 50_000_000, "maxResourceBufferSize": 20_000_000}),
     )?;
     eprintln!("抖音登录有效，正在打开目标视频页面");
-    let (urls, title) = fetch_video_candidates(&mut browser, source)?;
+    let (urls, title) = fetch_video_candidates(
+        &mut browser,
+        source,
+        &mut expected_id,
+        &mut tried_mobile_id,
+    )?;
     let _ = browser.close();
     drop(browser);
     let path = directory.join("source.mp4");
     eprintln!("已获取视频地址，正在下载视频");
-    download_video_file(&urls, &path)?;
+    download_video_file(&urls, &path, ua.as_deref())?;
     Ok((path, title))
 }
 
-fn fetch_video_candidates(browser: &mut Browser, source: &str) -> Result<(Vec<String>, String)> {
+fn fetch_video_candidates(
+    browser: &mut Browser,
+    source: &str,
+    expected_id: &mut Option<String>,
+    tried_mobile_id: &mut Option<String>,
+) -> Result<(Vec<String>, String)> {
     let mut target = source.to_owned();
     for attempt in 1..=TARGET_PAGE_ATTEMPTS {
         browser.cdp.clear_events();
-        browser.navigate(&target).context("打开目标视频页面失败")?;
-        match wait_for_video_candidates(browser)? {
+        browser
+            .navigate_with_referrer(&target, Some("https://www.douyin.com/"))
+            .context("打开目标视频页面失败")?;
+        match wait_for_video_candidates(browser, attempt, expected_id.as_deref())? {
             TargetFetchOutcome::Found(urls, title) => return Ok((urls, title)),
             TargetFetchOutcome::Terminal(error) => return Err(error),
-            TargetFetchOutcome::Retry { next_url } => {
+            TargetFetchOutcome::Retry { next_url, backoff } => {
+                if let Some(ref resolved) = next_url {
+                    if expected_id.is_none() {
+                        *expected_id = extract_aweme_id(resolved);
+                    }
+                    target = resolved.clone();
+                }
+                if let Some(ref id) = *expected_id {
+                    if tried_mobile_id.as_deref() != Some(id.as_str()) {
+                        *tried_mobile_id = Some(id.clone());
+                        if let Some(AwemeDetailOutcome::Video(detail)) = fetch_mobile_share_video(id)
+                        {
+                            if let Ok((urls, title)) = select_video_candidates(&detail) {
+                                eprintln!("桌面页未就绪，已通过移动端分享页兜底获取视频地址");
+                                return Ok((urls, title));
+                            }
+                        }
+                    }
+                }
                 if attempt < TARGET_PAGE_ATTEMPTS {
                     eprintln!(
-                        "未捕获到视频信息，准备重试打开目标页面（第 {attempt}/{TARGET_PAGE_ATTEMPTS} 次）"
+                        "未捕获到视频信息，退避 {} 秒后重试打开目标页面（第 {attempt}/{TARGET_PAGE_ATTEMPTS} 次）",
+                        backoff.as_secs()
                     );
                     browser.stop_loading();
                     let _ = browser.navigate("about:blank");
-                    if let Some(resolved) = next_url {
-                        target = resolved;
-                    }
-                    thread::sleep(Duration::from_secs(3));
+                    thread::sleep(backoff);
                 }
             }
         }
@@ -321,119 +764,147 @@ fn fetch_video_candidates(browser: &mut Browser, source: &str) -> Result<(Vec<St
     bail!("抖音未返回可读取的视频信息，请确认视频可播放，或重新登录完成验证码")
 }
 
-fn wait_for_video_candidates(browser: &mut Browser) -> Result<TargetFetchOutcome> {
-    let deadline = Instant::now() + TARGET_PAGE_WAIT;
+fn wait_for_video_candidates(
+    browser: &mut Browser,
+    attempt: usize,
+    expected_aweme_id: Option<&str>,
+) -> Result<TargetFetchOutcome> {
+    let started = Instant::now();
+    let mut deadline = started + TARGET_PAGE_WAIT;
+    let mut extended = false;
     let mut last_probe = Instant::now();
-    let mut requests: HashMap<String, i64> = HashMap::new();
-    let mut detail_seen = 0usize;
-    let mut detail_failed = 0usize;
+    let mut tracker = NetworkTracker::default();
     let mut detail_risk = false;
-    let mut filter_reason: Option<String> = None;
 
-    while Instant::now() < deadline {
-        if let Some(event) = browser.cdp.event()? {
-            let params = &event["params"];
-            if event["method"] == "Network.responseReceived"
-                && params["response"]["url"]
-                    .as_str()
-                    .is_some_and(is_aweme_detail_url)
-            {
-                if let Some(id) = params["requestId"].as_str() {
-                    let status = params["response"]["status"].as_i64().unwrap_or(0);
-                    requests.insert(id.to_owned(), status);
-                    detail_seen += 1;
-                }
-            }
-            if event["method"] == "Network.loadingFailed" {
-                if let Some(id) = params["requestId"].as_str() {
-                    if requests.remove(id).is_some() {
-                        detail_failed += 1;
-                        let reason = params["errorText"].as_str().unwrap_or("unknown");
-                        eprintln!("aweme/detail 请求失败：{reason}");
-                    }
-                }
-            }
-            if event["method"] == "Network.loadingFinished" {
-                if let Some(id) = params["requestId"].as_str() {
-                    if let Some(status) = requests.remove(id) {
-                        match read_aweme_detail(&mut browser.cdp, id, status) {
-                            AwemeDetailOutcome::Video(detail) => {
-                                return match select_video_candidates(&detail) {
-                                    Ok((urls, title)) => Ok(TargetFetchOutcome::Found(urls, title)),
-                                    Err(error) => Ok(TargetFetchOutcome::Terminal(error)),
-                                };
-                            }
-                            AwemeDetailOutcome::Filtered(reason) => {
-                                eprintln!("抖音返回视频受限（filter_reason={reason}）");
-                                filter_reason = Some(reason);
-                                break;
-                            }
-                            AwemeDetailOutcome::RiskControl(note) => {
-                                detail_risk = true;
-                                eprintln!("aweme/detail 疑似受风控或拒绝（{note}）");
-                            }
-                            AwemeDetailOutcome::ReadError(note) => {
-                                detail_failed += 1;
-                                eprintln!("aweme/detail 响应读取失败（{note}）");
-                                if let Some((urls, title)) = extract_embedded_video(browser)? {
-                                    return Ok(TargetFetchOutcome::Found(urls, title));
-                                }
+    loop {
+        while Instant::now() < deadline {
+            if let Some(event) = browser.cdp.event()? {
+                if let Some((req_id, status)) = tracker.on_event(&event) {
+                    match read_aweme_detail(&mut browser.cdp, &req_id, status) {
+                        AwemeDetailOutcome::Video(detail) => {
+                            return match select_video_candidates(&detail) {
+                                Ok((urls, title)) => Ok(TargetFetchOutcome::Found(urls, title)),
+                                Err(error) => Ok(TargetFetchOutcome::Terminal(error)),
+                            };
+                        }
+                        AwemeDetailOutcome::Filtered(reason) => {
+                            eprintln!("抖音返回视频受限（filter_reason={reason}）");
+                            return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
+                                describe_filter_reason(&reason)
+                            )));
+                        }
+                        AwemeDetailOutcome::RiskControl(note) => {
+                            detail_risk = true;
+                            eprintln!("aweme/detail 疑似受风控或拒绝（{note}）");
+                        }
+                        AwemeDetailOutcome::ReadError(note) => {
+                            tracker.detail_failed += 1;
+                            eprintln!("aweme/detail 响应读取失败（{note}）");
+                            if let Some((urls, title)) =
+                                extract_embedded_video(browser, expected_aweme_id)?
+                            {
+                                return Ok(TargetFetchOutcome::Found(urls, title));
                             }
                         }
                     }
                 }
             }
-        }
-        if last_probe.elapsed() >= EMBEDDED_PROBE_INTERVAL {
-            last_probe = Instant::now();
-            if let Some((urls, title)) = extract_embedded_video(browser)? {
-                return Ok(TargetFetchOutcome::Found(urls, title));
+            if last_probe.elapsed() >= EMBEDDED_PROBE_INTERVAL {
+                last_probe = Instant::now();
+                if let Some((urls, title)) = extract_embedded_video(browser, expected_aweme_id)? {
+                    return Ok(TargetFetchOutcome::Found(urls, title));
+                }
+                let diag = inspect_page_state(browser);
+                if diag.captcha {
+                    log_page_diagnostics(
+                        &diag,
+                        &tracker,
+                        detail_risk,
+                        started.elapsed().as_millis(),
+                    );
+                    return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
+                        "检测到抖音安全验证页面，请重新运行 Docker login 完成验证"
+                    )));
+                }
             }
-            let diag = inspect_page_state(browser);
-            if diag.captcha {
-                log_page_diagnostics(&diag, detail_seen, detail_failed, detail_risk);
-                return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
-                    "检测到抖音安全验证页面，请重新运行 Docker login 完成验证"
-                )));
-            }
         }
-    }
 
-    if let Some((urls, title)) = extract_embedded_video(browser)? {
-        return Ok(TargetFetchOutcome::Found(urls, title));
+        if let Some((urls, title)) = extract_embedded_video(browser, expected_aweme_id)? {
+            return Ok(TargetFetchOutcome::Found(urls, title));
+        }
+        if let Some((urls, title)) = extract_dom_video(browser)? {
+            eprintln!("已从页面视频元素兜底获取地址");
+            return Ok(TargetFetchOutcome::Found(urls, title));
+        }
+
+        let diag = inspect_page_state(browser);
+        log_page_diagnostics(&diag, &tracker, detail_risk, started.elapsed().as_millis());
+        if diag.captcha {
+            return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
+                "检测到抖音安全验证页面，请重新运行 Docker login 完成验证"
+            )));
+        }
+
+        match decide_target_retry(
+            attempt,
+            TARGET_PAGE_ATTEMPTS,
+            &diag.ready_state,
+            diag.captcha,
+            detail_risk || tracker.captcha_net,
+            tracker.in_flight.len(),
+            extended,
+        ) {
+            TargetRetryDecision::ExtendWait(extra) => {
+                extended = true;
+                eprintln!(
+                    "页面仍在加载（readyState={}，in_flight={}），延长等待 {} 秒",
+                    diag.ready_state,
+                    tracker.in_flight.len(),
+                    extra.as_secs()
+                );
+                deadline = Instant::now() + extra;
+                continue;
+            }
+            TargetRetryDecision::RetryAfter(backoff) => {
+                return Ok(TargetFetchOutcome::Retry {
+                    next_url: diag.canonical_url,
+                    backoff,
+                });
+            }
+            TargetRetryDecision::Abort => {
+                return Ok(TargetFetchOutcome::Retry {
+                    next_url: diag.canonical_url,
+                    backoff: Duration::from_secs(10),
+                });
+            }
+        }
     }
-    if let Some((urls, title)) = extract_dom_video(browser)? {
-        eprintln!("已从页面视频元素兜底获取地址");
-        return Ok(TargetFetchOutcome::Found(urls, title));
-    }
-    if let Some(reason) = filter_reason {
-        return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
-            describe_filter_reason(&reason)
-        )));
-    }
-    let diag = inspect_page_state(browser);
-    log_page_diagnostics(&diag, detail_seen, detail_failed, detail_risk);
-    if diag.captcha {
-        return Ok(TargetFetchOutcome::Terminal(anyhow::anyhow!(
-            "检测到抖音安全验证页面，请重新运行 Docker login 完成验证"
-        )));
-    }
-    Ok(TargetFetchOutcome::Retry {
-        next_url: diag.canonical_url,
-    })
 }
 
 pub fn is_aweme_detail_url(url: &str) -> bool {
-    ["/aweme/v1/web/aweme/detail", "/aweme/v2/web/aweme/detail"]
-        .iter()
-        .any(|needle| {
-            url.find(needle).is_some_and(|idx| {
-                matches!(
-                    url.as_bytes().get(idx + needle.len()),
-                    None | Some(b'/') | Some(b'?')
-                )
-            })
+    [
+        "/aweme/v1/web/aweme/detail",
+        "/aweme/v2/web/aweme/detail",
+        "/web/api/v2/aweme/iteminfo",
+    ]
+    .iter()
+    .any(|needle| {
+        url.find(needle).is_some_and(|idx| {
+            matches!(
+                url.as_bytes().get(idx + needle.len()),
+                None | Some(b'/') | Some(b'?')
+            )
         })
+    })
+}
+
+fn is_verify_network_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("verify.snssdk.com")
+        || lower.contains("rmc.bytedance.com")
+        || lower.contains("verify.zijieapi.com")
+        || lower.contains("verify_center")
+        || lower.contains("captcha")
 }
 
 fn read_aweme_detail(
@@ -502,6 +973,10 @@ pub fn parse_aweme_detail_response(status: i64, body: &[u8]) -> AwemeDetailOutco
     AwemeDetailOutcome::ReadError(format!("HTTP {status}，缺少 status_code"))
 }
 
+fn is_deleted_filter_reason(reason: &str) -> bool {
+    matches!(reason, "core_dep" | "status_delete" | "delete")
+}
+
 fn describe_filter_reason(reason: &str) -> String {
     match reason {
         "core_dep" | "status_delete" | "delete" => {
@@ -515,13 +990,37 @@ fn describe_filter_reason(reason: &str) -> String {
     }
 }
 
-fn extract_embedded_video(browser: &mut Browser) -> Result<Option<(Vec<String>, String)>> {
+fn extract_embedded_video(
+    browser: &mut Browser,
+    expected_aweme_id: Option<&str>,
+) -> Result<Option<(Vec<String>, String)>> {
     let expression = r#"(()=>{
         const sources = [];
-        if (window._ROUTER_DATA) sources.push(window._ROUTER_DATA);
-        const render = document.getElementById('RENDER_DATA');
-        if (render && render.textContent) {
-            try { sources.push(JSON.parse(decodeURIComponent(render.textContent.trim()))); } catch (e) {}
+        const pushSafe = (obj) => {
+            if (!obj) return;
+            try { sources.push(JSON.parse(JSON.stringify(obj))); } catch (e) {}
+        };
+        if (window._ROUTER_DATA) pushSafe(window._ROUTER_DATA);
+        for (const id of ['RENDER_DATA', 'SIGI_STATE']) {
+            const el = document.getElementById(id);
+            if (el && el.textContent) {
+                const raw = el.textContent.trim();
+                try { sources.push(JSON.parse(decodeURIComponent(raw))); continue; } catch (e) {}
+                try { sources.push(JSON.parse(raw)); } catch (e) {}
+            }
+        }
+        if (sources.length === 0) {
+            for (const script of document.querySelectorAll('script')) {
+                const txt = script.textContent || '';
+                const idx = txt.indexOf('window._ROUTER_DATA');
+                if (idx >= 0) {
+                    const eq = txt.indexOf('=', idx);
+                    if (eq >= 0) {
+                        const body = txt.slice(eq + 1).trim().replace(/;\s*$/, '');
+                        try { sources.push(JSON.parse(body)); break; } catch (e) {}
+                    }
+                }
+            }
         }
         return sources;
     })()"#;
@@ -533,7 +1032,7 @@ fn extract_embedded_video(browser: &mut Browser) -> Result<Option<(Vec<String>, 
         Err(error) if error.to_string().contains("浏览器连接已中断") => return Err(error),
         Err(_) => return Ok(None),
     };
-    let Some(detail) = find_video(&evaluated["result"]["value"]) else {
+    let Some(detail) = find_video_by_id(&evaluated["result"]["value"], expected_aweme_id) else {
         return Ok(None);
     };
     Ok(select_video_candidates(&detail).ok())
@@ -655,13 +1154,29 @@ pub fn parse_page_diagnostics(value: &Value) -> PageDiagnostics {
 
 fn log_page_diagnostics(
     diag: &PageDiagnostics,
-    detail_seen: usize,
-    detail_failed: usize,
+    tracker: &NetworkTracker,
     detail_risk: bool,
+    elapsed_ms: u128,
 ) {
+    let doc_status = tracker
+        .doc_status
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "none".into());
     eprintln!(
-        "目标页面诊断：url={} readyState={} detail_seen={} detail_failed={} detail_risk={} captcha={}",
-        diag.safe_url, diag.ready_state, detail_seen, detail_failed, detail_risk, diag.captcha
+        "目标页面诊断：url={} doc_status={} readyState={} elapsed_ms={} net_total={} net_failed={} in_flight={} detail_sent={} detail_seen={} detail_failed={} detail_risk={} captcha_net={} captcha={}",
+        diag.safe_url,
+        doc_status,
+        diag.ready_state,
+        elapsed_ms,
+        tracker.net_total,
+        tracker.net_failed,
+        tracker.in_flight.len(),
+        tracker.detail_sent,
+        tracker.detail_seen,
+        tracker.detail_failed,
+        detail_risk,
+        tracker.captcha_net,
+        diag.captcha
     );
 }
 
@@ -694,12 +1209,16 @@ fn has_verify_marker(text: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-fn download_video_file(urls: &[String], path: &Path) -> Result<()> {
+fn download_video_file(urls: &[String], path: &Path, user_agent: Option<&str>) -> Result<()> {
     let maximum: u64 = std::env::var("VIDEO_MAX_DOWNLOAD_MB")
         .unwrap_or_else(|_| "2048".into())
         .parse::<u64>()?
         .checked_mul(1048576)
         .context("下载大小设置过大")?;
+    let ua = user_agent
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_DESKTOP_UA);
     let client = Client::builder()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .connect_timeout(Duration::from_secs(30))
@@ -714,7 +1233,7 @@ fn download_video_file(urls: &[String], path: &Path) -> Result<()> {
             let response = client
                 .get(url)
                 .header("Referer", "https://www.douyin.com/")
-                .header("User-Agent", "Mozilla/5.0")
+                .header("User-Agent", ua)
                 .send()
                 .and_then(|resp| resp.error_for_status());
             let mut response = match response {
@@ -747,17 +1266,55 @@ fn download_video_file(urls: &[String], path: &Path) -> Result<()> {
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("抖音视频下载失败")))
 }
 
-pub fn find_video(value: &Value) -> Option<Value> {
-    if value
+fn node_matches_aweme_id(value: &Value, expected_id: &str) -> bool {
+    for key in ["aweme_id", "awemeId"] {
+        if let Some(raw) = value.get(key) {
+            if raw.as_str() == Some(expected_id)
+                || raw.as_u64().is_some_and(|n| n.to_string() == expected_id)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_playable_video_node(value: &Value) -> bool {
+    value
         .get("video")
         .is_some_and(|video| video.get("play_addr").is_some() || video.get("playAddr").is_some())
         && select_video_candidates(value).is_ok()
-    {
+}
+
+pub fn find_video(value: &Value) -> Option<Value> {
+    find_video_by_id(value, None)
+}
+
+pub fn find_video_by_id(value: &Value, expected_aweme_id: Option<&str>) -> Option<Value> {
+    if let Some(expected_id) = expected_aweme_id {
+        return find_video_matching_id(value, expected_id);
+    }
+    if is_playable_video_node(value) {
         return Some(value.clone());
     }
     match value {
-        Value::Object(items) => items.values().find_map(find_video),
-        Value::Array(items) => items.iter().find_map(find_video),
+        Value::Object(items) => items.values().find_map(|item| find_video_by_id(item, None)),
+        Value::Array(items) => items.iter().find_map(|item| find_video_by_id(item, None)),
+        _ => None,
+    }
+}
+
+fn find_video_matching_id(value: &Value, expected_id: &str) -> Option<Value> {
+    if node_matches_aweme_id(value, expected_id) && is_playable_video_node(value) {
+        return Some(value.clone());
+    }
+    match value {
+        Value::Object(items) => items
+            .values()
+            .find_map(|item| find_video_matching_id(item, expected_id)),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_video_matching_id(item, expected_id)),
         _ => None,
     }
 }
