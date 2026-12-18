@@ -376,7 +376,8 @@ fn resolve_aweme_id(source: &str) -> Option<String> {
 }
 
 pub fn normalize_play_url(url: &str) -> String {
-    url.replace("/playwm/", "/play/").replace("playwm?", "play?")
+    url.replace("/playwm/", "/play/")
+        .replace("playwm?", "play?")
 }
 
 // Lightweight mobile SSR fallback following wujunwei928/parse-video (MIT):
@@ -576,7 +577,9 @@ impl NetworkTracker {
                     }
                     if let Some(url) = params["request"]["url"].as_str() {
                         if is_aweme_detail_url(url) {
-                            self.detail_requests.entry(req_id.to_owned()).or_insert(None);
+                            self.detail_requests
+                                .entry(req_id.to_owned())
+                                .or_insert(None);
                             self.detail_sent += 1;
                         }
                         if is_verify_network_url(url) {
@@ -701,12 +704,8 @@ fn download(config: &Config, source: &str, directory: &Path) -> Result<(PathBuf,
         json!({"maxTotalBufferSize": 50_000_000, "maxResourceBufferSize": 20_000_000}),
     )?;
     eprintln!("抖音登录有效，正在打开目标视频页面");
-    let (urls, title) = fetch_video_candidates(
-        &mut browser,
-        source,
-        &mut expected_id,
-        &mut tried_mobile_id,
-    )?;
+    let (urls, title) =
+        fetch_video_candidates(&mut browser, source, &mut expected_id, &mut tried_mobile_id)?;
     let _ = browser.close();
     drop(browser);
     let path = directory.join("source.mp4");
@@ -740,7 +739,8 @@ fn fetch_video_candidates(
                 if let Some(ref id) = *expected_id {
                     if tried_mobile_id.as_deref() != Some(id.as_str()) {
                         *tried_mobile_id = Some(id.clone());
-                        if let Some(AwemeDetailOutcome::Video(detail)) = fetch_mobile_share_video(id)
+                        if let Some(AwemeDetailOutcome::Video(detail)) =
+                            fetch_mobile_share_video(id)
                         {
                             if let Ok((urls, title)) = select_video_candidates(&detail) {
                                 eprintln!("桌面页未就绪，已通过移动端分享页兜底获取视频地址");

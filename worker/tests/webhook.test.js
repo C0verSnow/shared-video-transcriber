@@ -96,7 +96,7 @@ test('only the owner can change the allowlist and CI shares its authorization', 
 
 test('handles malformed URLs without throwing, supports multi-admin IDs and /start@Bot', async (t) => {
   assert.equal(douyinUrl('https://douyin.com:bad/1'), null);
-  assert.equal(douyinUrl('douyin.com/[broken'), null);
+  assert.equal(douyinUrl('https://douyin.com:99999/1'), null);
   const users = new Map();
   const object = new TelegramAllowlist({
     storage: {

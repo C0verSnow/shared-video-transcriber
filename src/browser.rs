@@ -258,7 +258,10 @@ pub fn should_queue_cdp_event(message: &Value) -> bool {
     method.starts_with("Network.") || method.starts_with("Page.")
 }
 
-pub fn check_browser_version_compat(profile_version: &str, runtime_version: &str) -> Option<String> {
+pub fn check_browser_version_compat(
+    profile_version: &str,
+    runtime_version: &str,
+) -> Option<String> {
     let profile_major = parse_chromium_major(profile_version)?;
     let runtime_major = parse_chromium_major(runtime_version)?;
     if runtime_major < profile_major {

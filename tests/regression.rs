@@ -802,7 +802,13 @@ fn profile_prefix_normalization_and_archive_excludes_caches_and_rejects_symlinks
     builder
         .append_link(&mut header, "evil-link", "/etc/passwd")
         .unwrap();
-    builder.into_inner().unwrap().finish().unwrap().finish().unwrap();
+    builder
+        .into_inner()
+        .unwrap()
+        .finish()
+        .unwrap()
+        .finish()
+        .unwrap();
     let bad_dest = work.path().join("bad-dest");
     fs::create_dir(&bad_dest).unwrap();
     assert!(decrypt_archive(&bad_archive, &bad_dest, &key).is_err());

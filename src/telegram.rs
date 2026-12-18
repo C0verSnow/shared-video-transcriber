@@ -9,7 +9,12 @@ use std::{fs, path::PathBuf, thread, time::Duration};
 
 const TELEGRAM_ATTEMPTS: usize = 3;
 const MAX_ERROR_REASON_CHARS: usize = 1000;
-const RESULT_ARTIFACTS: &[&str] = &["transcript.txt", "transcript.srt", "result.json", "error.txt"];
+const RESULT_ARTIFACTS: &[&str] = &[
+    "transcript.txt",
+    "transcript.srt",
+    "result.json",
+    "error.txt",
+];
 
 pub fn transcribe_job(config: &Config) -> Result<()> {
     let input = required("VIDEO_INPUT")?;
