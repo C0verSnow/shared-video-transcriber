@@ -44,9 +44,17 @@
 
 - [1797563136] 遇到的问题：Run `49240117872`（链接 `https://v.douyin.com/5rrrLdlaP2Q/`）首页验登录有效，但打开目标视频页 `/video/7708739702790459569` 时受高延迟 DERP 隧道、CI 容器 `UTC`/`en-US` 环境与大陆出口矛盾、QUIC/后台流量阻塞、从 `about:blank` 无 `Referer` 3 秒高频连刷 3 次叠加影响，前两轮卡在 `readyState=interactive detail_seen=0`，第 3 轮命中滑块安全验证；同时旧 `scripts/login.mjs` 依赖 7 天过期的 `amd64` CI artifact `docker-login-image`，超期后本机无法扫码刷新；通用解决步骤：新增借鉴 `LearnWords` / `TGMusic` 的 `docker-compose.login.yml` + `scripts/docker-login.sh` + `scripts/docker-session.mjs`（固定多架构 `linuxserver/chromium` + `node:22-bookworm-slim` + 固定 SHA-256 `age v1.4.0`，零 Python、100% 兼容 Rust R2 `age` 档案，支持 `--verify-url` 同步验目标视频页）；在 `Dockerfile`/`src/browser.rs`/`src/media.rs` 补齐 `Asia/Shanghai` + `zh-CN` + `1440x1000` + 反检测/防 WebRTC 泄漏/禁 QUIC 启动参数、`Referer` 透传、90 秒+45 秒自适应等待、10-15 秒长退避、`iesdouyin.com/share/video/<aweme_id>` 轻量 SSR 通道、`aweme_id` 精准匹配与 `Network.requestWillBeSent` 全链路诊断。
 
+## 问题12及解决模板：抖音正常页面常驻隐藏 `nocaptcha-container`（`rmc-nocaptcha`）iframe 导致验证码误判
+
+- [1797566424] 遇到的问题：本机 Docker Chromium 实测已登录抖音首页时，`profile/self` 返回 `status_code=0` 且账号已登录，但页面仍被误判为 `CAPTCHA_REQUIRED`；通过 CDP 现场取证发现抖音正常页面会常驻一个不可见的后台遥测 iframe（`id="nocaptcha-container"`、`src=".../rc-verifycenter/rmc-nocaptcha/..."`、`visible=false`），旧选择器 `iframe[src*="verify"], iframe[src*="captcha"]` 未校验可见性且未排除 `nocaptcha`，同样会在 Run `49240117872` 目标页触发假阳性验证码中止；通用解决步骤：在 `src/media.rs`（`inspect_page_state` 与 `is_verify_network_url`）与 `scripts/docker-session.mjs` 统一排除 `id`/`src`/`url` 含 `nocaptcha` 的元素与请求，并仅将实际可见（`display !== 'none'`、`visibility !== 'hidden'`、宽高 `> 10px`）的验证码 DOM 判定为安全验证。
+
+## 问题13及解决模板：Debian Chromium 缺 `chromium-l10n`/`zh_CN.UTF-8` 忽略 `--lang=zh-CN` 与 `age v1.4.0` 默认生成 PQ 密钥
+
+- [1797566424] 遇到的问题：CI `docker` 阶段新增的 `browser-check` 校验出 Debian `bookworm-slim` 下即使传入 `--lang=zh-CN`，`navigator.language` 仍回退为 `en-US`；同时 `FiloSottile/age` `v1.4.0` 的 `age-keygen` 默认生成后量子混合密钥（`AGE-SECRET-KEY-PQ-1...`），导致单测筛选经典 X25519 密钥前缀失败；通用解决步骤：`Dockerfile` 补装 `chromium-l10n` 与 `locales` 并生成 `zh_CN.UTF-8`、设 `LANG=zh_CN.UTF-8` / `LANGUAGE=zh_CN:zh`，`src/browser.rs` 同步透传中文环境变量；调用 `age-keygen` 生成经典 X25519 密钥时显式传 `-pq=false`。
+
 ## 想做：
 
-- [1797563136] 推送 `feat/douyin-docker-login` 分支并跑通远端 CI 基础检查，启动本机 Docker Chromium 引导主人扫码登录并验证 `https://v.douyin.com/5rrrLdlaP2Q/`，上传新加密档案后在 GitHub Actions 跑通 `tests.yml` 与 `transcribe.yml` 实测，合并 PR 并关闭 Issue #10。
+- [1797566424] 等待最终提交的 `Rust and Docker checks` 全绿后合并 PR #11 至 `main`，确认 Issue #10 自动关闭。
 
 ## 做完：
 
@@ -68,7 +76,10 @@
 - [1796903504] 完成 `src/browser.rs`、`src/media.rs`、`src/telegram.rs`、`.github/workflows/transcribe.yml`、`tests/regression.rs`、`docs/DESIGN.md` 与 `README.md` 改动并创建 PR #9。
 - [1796905792] 修正 CI 检出的 1 处 `rustfmt` 折行、1 处 `clippy::sliced_string_as_bytes`，并顺带定位修掉 `configuration`（job `149140800806`）中 `reqwest` 未锁 IPv4 导致大陆出口探测卡 IPv6 超时的问题；`Rust and Docker checks`（run `48544015197`）全部通过。
 - [1796905792] 用原失败链接 `https://v.douyin.com/MQ_Bp9xZCmw/` 跑通 `transcribe.yml` 远端实测（run `48545107125`，5 分 17 秒）：488MB Whisper 模型在切 Tailscale 前成功写入缓存（`Cache saved with key: whisper-cpp-v1.9.5-small`），并实证 `aweme/detail` 出现 `No resource with given identifier found` 后被新增的嵌入式 SSR 兜底在 1.5 秒内救回，4.2 秒下完视频并完成转文字与 Telegram 三文件交付，随后合并 PR #9 并关闭 Issue #8。
-- [1797563136] 排查 Issue #10 指向的失败运行 `49240117872`（链接 `https://v.douyin.com/5rrrLdlaP2Q/`）并结合只读深挖审计与 GitHub 活跃开源项目核对（`C0verSnow/LearnWords`、`C0verSnow/TGMusic`、`linuxserver/docker-chromium`、`FiloSottile/age`、`wujunwei928/parse-video`、`autoscrape-labs/pydoll`），完成本机 Docker Chromium 三容器零 Python 扫码登录方案及全仓 P0/P1/P2 修复与对应测试、文档更新。
+- [1797563136] 排查 Issue #10 指向的失败运行 `49240117872`（链接 `https://v.douyin.com/5rrrLdlaP2Q/`）并结合只读深挖审计与 GitHub 活跃开源项目核对（`C0verSnow/LearnWords`、`C0verSnow/TGMusic`、`linuxserver/docker-chromium`、`FiloSottile/age`、`wujunwei928/parse-video`、`autoscrape-labs/pydoll`），完成本机 Docker Chromium 三容器零 Python 扫码登录方案及全仓 P0/P1/P2 修复与对应测试、文档更新，并创建 PR #11。
+- [1797566424] 修正 CI 检出的 `rustfmt` 折行、`webhook.test.js` 畸形 URL 用例、`Dockerfile` 中文 locale（`chromium-l10n` + `zh_CN.UTF-8`）及 `age-keygen -pq=false` 问题；本机 `http://127.0.0.1:3000` 启动多架构 `linuxserver/chromium` 引导主人完成抖音扫码与安全验证，现场定位并修复隐藏 `nocaptcha-container`（`rmc-nocaptcha`）误判验证码的真实缺陷，自动通过 `--verify-url https://v.douyin.com/5rrrLdlaP2Q/` 复检、优雅停容器（`ExitCode=0`）并加密上传新档案 `profiles/douyin/07c04d27-0c13-4a8c-9cd3-772f3d6a6569.tar.gz.age`（348 个文件，12.9 MB）至私有 R2、更新 `latest.json` 并清理本机明文。
+- [1797566424] 远端 `Rust and Docker checks`（push Run `50217805127` 与 PR Run `50217811076`）全绿：`rust`（含 Node `age` -> Rust `decrypt_archive` 互操作测试与 Python-free 检查）、`webhook`（含 `tests/docker-login.test.mjs`）、`docker`（含 `Asia/Shanghai` + `zh-CN` + `webdriver=false` 检查、预构建 `linuxserver/chromium` GUI+CDP 探针、Whisper 与 OCR）及 `configuration`（实测新 R2 档案在全新 Ubuntu Runner 解密恢复并通过 Tailscale `armbian` 大陆出口完成抖音真实登录校验，`Chrome/156.0.8078.149` 无版本回退告警）全部通过。
+- [1797566424] 用 Issue #10 原失败链接 `https://v.douyin.com/5rrrLdlaP2Q/` 触发 `transcribe.yml` 远端全链路实测（Run `50218693011`）：5.2 秒通过新增 `iesdouyin.com/share/video/<aweme_id>/` 移动端轻量 SSR 通道解析出视频地址（0 验证码、0 桌面慢加载）、下载音视频、完成 Whisper 转文字并成功交付 TXT/SRT/JSON 至 Telegram。
 
 ## 没做：
 
@@ -78,4 +89,4 @@
 
 ## 在做：
 
-- [1797563136] 提交 `feat/douyin-docker-login` 分支改动，推送触发远端 CI 验证，并准备启动本机 Docker Chromium 请主人扫码刷新抖音登录档案。
+- [1797566424] 按仓库约定第 n-1 步提交整理后的 `tasklist.md`，第 n 步补充 `tests/docker-login.test.mjs` 对隐藏 `nocaptcha` iframe 排除规则的回归断言，确认最终 CI 全绿后合并 PR #11 并关闭 Issue #10。
