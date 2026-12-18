@@ -293,7 +293,10 @@ test('prepare and upload roundtrip encrypts with age and updates mock R2 latest.
     throw error;
   }
 
-  const keygen = spawnSync(bins.ageKeygenBin, [], { encoding: 'utf8' });
+  let keygen = spawnSync(bins.ageKeygenBin, ['-pq=false'], { encoding: 'utf8' });
+  if (keygen.status !== 0) {
+    keygen = spawnSync(bins.ageKeygenBin, [], { encoding: 'utf8' });
+  }
   assert.equal(keygen.status, 0);
   const secretKey = keygen.stdout
     .split(/\r?\n/)

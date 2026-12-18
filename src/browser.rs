@@ -66,6 +66,8 @@ impl Browser {
         let mut command = Command::new(&config.chromium);
         command
             .env("DISPLAY", &display)
+            .env("LANG", "zh_CN.UTF-8")
+            .env("LANGUAGE", "zh_CN:zh")
             .args(chromium_args(&user_data, debug_port))
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_writer));

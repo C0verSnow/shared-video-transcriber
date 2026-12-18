@@ -15,7 +15,7 @@ FROM debian:bookworm-slim
 ARG TARGETARCH
 ARG NBOCR_VERSION=v0.2.3
 ARG CHROMIUM_CACHE_BUST=2026-12
-RUN echo "${CHROMIUM_CACHE_BUST}" > /dev/null && apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata chromium chromium-sandbox ffmpeg xvfb x11vnc fonts-noto-cjk curl xz-utils && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone && rm -rf /var/lib/apt/lists/*
+RUN echo "${CHROMIUM_CACHE_BUST}" > /dev/null && apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata locales chromium chromium-l10n chromium-sandbox ffmpeg xvfb x11vnc fonts-noto-cjk curl xz-utils && ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && echo Asia/Shanghai > /etc/timezone && sed -i 's/^# *zh_CN.UTF-8/zh_CN.UTF-8/' /etc/locale.gen && locale-gen zh_CN.UTF-8 && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
       amd64) NBOCR_TARGET="x86_64-unknown-linux-gnu"; NBOCR_SHA256="5e34f9c4d076e2e7034f655836e1031ec99abe287ffd0d375fda35cdec10eabc" ;; \
@@ -37,7 +37,7 @@ COPY --from=whisper-build /whisper/build/bin/whisper-cli /usr/local/bin/whisper-
 RUN useradd -m -u 1000 transcriber && mkdir -p /data /models && chown transcriber:transcriber /data /models
 USER transcriber
 WORKDIR /home/transcriber
-ENV TZ=Asia/Shanghai LANG=C.UTF-8 VIDEO_DATA_DIR=/data WHISPER_MODEL=/models/ggml-small.bin
+ENV TZ=Asia/Shanghai LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_ALL=zh_CN.UTF-8 VIDEO_DATA_DIR=/data WHISPER_MODEL=/models/ggml-small.bin
 EXPOSE 6080
 ENTRYPOINT ["shared-video-transcriber"]
 CMD ["--help"]
