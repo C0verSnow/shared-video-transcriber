@@ -900,6 +900,9 @@ pub fn is_aweme_detail_url(url: &str) -> bool {
 
 fn is_verify_network_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
+    if lower.contains("nocaptcha") {
+        return false;
+    }
     lower.contains("verify.snssdk.com")
         || lower.contains("rmc.bytedance.com")
         || lower.contains("verify.zijieapi.com")
@@ -1090,9 +1093,19 @@ pub fn parse_dom_video_result(value: &Value) -> Option<(Vec<String>, String)> {
 fn inspect_page_state(browser: &mut Browser) -> PageDiagnostics {
     let expression = r#"(()=>{
         const text = (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : '');
-        const hasCaptchaDom = Boolean(
-            document.querySelector('#captcha_container, .captcha_verify_container, iframe[src*="verify"], iframe[src*="captcha"]')
-        );
+        const isVisible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 10 && rect.height > 10;
+        };
+        const hasCaptchaDom = [...document.querySelectorAll('#captcha_container, .captcha_verify_container, iframe[src*="verify"], iframe[src*="captcha"]')].some((el) => {
+            const id = String(el.id || '').toLowerCase();
+            const src = String(el.getAttribute('src') || '').toLowerCase();
+            if (id.includes('nocaptcha') || src.includes('nocaptcha')) return false;
+            return isVisible(el);
+        });
         return {
             origin: location.origin || '',
             pathname: location.pathname || '',

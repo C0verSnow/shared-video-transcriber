@@ -739,6 +739,15 @@ fn network_tracker_records_pre_header_detail_failure_and_doc_status() {
     assert_eq!(tracker.detail_failed, 1);
     assert_eq!(tracker.net_total, 2);
     assert_eq!(tracker.net_failed, 1);
+    assert!(!tracker.captcha_net);
+    // Background rmc-nocaptcha telemetry iframe must not be misclassified as captcha.
+    assert!(tracker
+        .on_event(&json!({
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "nc1", "type": "Document", "request": {"url": "https://lf-rc1.yhgfb-cn-static.com/obj/rc-verifycenter/rmc-nocaptcha/1.0.0.54/index.html"}}
+        }))
+        .is_none());
+    assert!(!tracker.captcha_net);
 }
 
 #[test]

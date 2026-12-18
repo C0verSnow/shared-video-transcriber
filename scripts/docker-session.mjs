@@ -731,9 +731,21 @@ async function connectBrowser(timeoutSec = 90, cdpBase = 'http://127.0.0.1:9222'
 async function evaluateDouyinSnapshot(cdp) {
   const expression = `(async () => {
     const text = (document.body && document.body.innerText ? document.body.innerText.slice(0, 2000) : '');
-    const hasCaptchaDom = Boolean(
-      document.querySelector('#captcha_container, .captcha_verify_container, iframe[src*="verify"], iframe[src*="captcha"]')
-    );
+    const isVisible = (el) => {
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 10 && rect.height > 10;
+    };
+    const hasCaptchaDom = [...document.querySelectorAll(
+      '#captcha_container, .captcha_verify_container, iframe[src*="verify"], iframe[src*="captcha"]'
+    )].some((el) => {
+      const id = String(el.id || '').toLowerCase();
+      const src = String(el.getAttribute('src') || '').toLowerCase();
+      if (id.includes('nocaptcha') || src.includes('nocaptcha')) return false;
+      return isVisible(el);
+    });
     const pageDiagnostics = {
       origin: location.origin || '',
       pathname: location.pathname || '',
