@@ -29,3 +29,5 @@ Telegram 个人账号的机器人创建与管理使用现有 gotd/cli 会话；�
 R2 每次上传唯一版本对象，成功后更新 latest.json。下载、认证解密和完整目录检查通过后才恢复。CI 只读恢复后的账号档案，不在每次转文字后回写账号，避免失败任务污染已验证登录。
 
 真实分享链接验收发现，首次 Tailscale up 还没有节点列表时不能按主机名选择出口。已检索并核对 [Tailscale 官方实现](https://github.com/tailscale/tailscale/blob/0d822c9d3ab06465e95868fe63c6a26fff55e170/ipn/prefs.go)：先用官方 Action 加入网络，再用 tailscale set 选择 armbian；转录入口继续核对实际出口、地区和抖音连通性。使用同一条用户链接复验，远端获取视频、转文字、Telegram 三种文件交付全部通过，见 [真实视频验收 CI](https://github.com/C0verSnow/shared-video-transcriber/actions/runs/43560354503)。
+
+后续排查发现，若 Tailnet 开启 MagicDNS 但 ACL 未放行 exit node 的 PeerAPI 端口，Runner 切入 exit node 后的 DNS 查询会被静默丢弃，叠加跨境 UDP 抖动容易触发探测超时。除建议在 Tailscale 后台配置国内 Global nameservers 并开启 Override DNS servers 外，代码与 CI 侧补充了切出口后 2 秒路由等待、ipip/B 站/腾讯多国内探测源 + Cloudflare 兜底、重试前 `tailscale ping` 保活、完整错误链展开以及失败后的脱敏 DNS/Tailscale 诊断输出。

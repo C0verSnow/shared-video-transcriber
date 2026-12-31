@@ -14,7 +14,10 @@ use shared_video_transcriber::{
         select_video_candidates, should_fallback_to_ocr, AudioFailureKind, AwemeDetailOutcome,
         NetworkTracker, Segment, TargetRetryDecision, TempFileGuard, TranscribeMode,
     },
-    network::{parse_cloudflare_trace_mainland, parse_ipip_mainland},
+    network::{
+        format_error_chain, parse_bilibili_mainland, parse_cloudflare_trace_mainland,
+        parse_ipip_mainland, parse_qq_mainland,
+    },
     ocr::{build_transcript, format_srt, parse_nbocr_jsonl, OcrBox, OcrFrameOutput, OcrRegion},
     profile::{decrypt_archive, encrypt_archive, normalize_profile_prefix, parse_identity},
     telegram::parse_retry_after,
@@ -397,8 +400,26 @@ fn verifies_mainland_ip_from_ipip_and_cloudflare() {
         r#"{"ret":"ok","data":{"ip":"8.8.8.8","location":["美国","加利福尼亚","","",""]}}"#
     )
     .unwrap());
+    assert!(parse_bilibili_mainland(
+        r#"{"code":0,"data":{"addr":"183.24.92.161","country":"中国","province":"广东"}}"#
+    )
+    .unwrap());
+    assert!(!parse_bilibili_mainland(
+        r#"{"code":0,"data":{"addr":"1.2.3.4","country":"中国","province":"香港特别行政区"}}"#
+    )
+    .unwrap());
+    assert!(parse_qq_mainland(
+        r#"{"ret":0,"ip":"183.24.92.161","country":"中国","province":"广东省"}"#
+    )
+    .unwrap());
+    assert!(!parse_qq_mainland(
+        r#"{"ret":0,"ip":"1.2.3.4","country":"中国","province":"台湾省"}"#
+    )
+    .unwrap());
     assert!(parse_cloudflare_trace_mainland("ip=183.24.92.161\nloc=CN\n").unwrap());
     assert!(!parse_cloudflare_trace_mainland("ip=8.8.8.8\nloc=US\n").unwrap());
+    let io_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out");
+    assert_eq!(format_error_chain(&io_err), "connect timed out");
 }
 
 #[test]

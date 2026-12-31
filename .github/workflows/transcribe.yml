@@ -114,6 +114,7 @@ jobs:
         run: |
           tailscale ping --c=3 --timeout=10s --until-direct=false "$TAILSCALE_EXIT_NODE" || true
           sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
+          sleep 2
       - name: Transcribe through the mainland exit node
         id: transcript
         if: steps.restore.outcome == 'success'
