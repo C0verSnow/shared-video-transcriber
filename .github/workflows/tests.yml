@@ -195,7 +195,7 @@ jobs:
           tailscale ping --c=3 --timeout=10s --until-direct=false "$TAILSCALE_EXIT_NODE" || true
           sudo tailscale set --exit-node="$TAILSCALE_EXIT_NODE" --exit-node-allow-lan-access=false
           sleep 2
-          docker run --rm --init --shm-size=1g --network host --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
+          docker run --rm --init --shm-size=1g --network host --dns 223.5.5.5 --dns 114.114.114.114 --cap-add=SYS_ADMIN --security-opt seccomp=unconfined \
             -v /tmp/douyin-check-data:/work-data \
             -v /var/run/tailscale:/var/run/tailscale:ro -v "$(command -v tailscale):/usr/local/bin/tailscale:ro" \
             -e TZ=Asia/Shanghai \

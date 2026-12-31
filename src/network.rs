@@ -30,8 +30,8 @@ fn check_tailscale() -> Result<()> {
     let client = Client::builder()
         .no_proxy()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(25))
         .build()?;
     verify_mainland_ip(&client, &expected)?;
     retry_get(&client, "https://www.douyin.com/", "当前出口无法访问抖音")?;
