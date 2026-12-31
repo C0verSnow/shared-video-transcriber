@@ -58,7 +58,7 @@
 
 ## 想做：
 
-- [1798733343] 推送 `fix/tailscale-exit-probe` 创建 PR（关联 Issue #12），跑通远端 `Rust and Docker checks` 与原失败链接 `https://v.douyin.com/CPd4SrCkg7M/` 的 `transcribe.yml` 实测，整理 `tasklist.md` 后合并 PR 并关闭 Issue #12。
+- [1798734682] 等待最终整理提交的 `Rust and Docker checks` 全绿后合并 PR #13 至 `main`，确认 Issue #12 自动关闭。
 
 ## 做完：
 
@@ -87,6 +87,8 @@
 - [1798687880] 排查失败运行 `52206356113`（job `161439663257`），切出分支 `fix/tailscale-exit-probe`，修复 `src/network.rs`、`scripts/check-deployment.mjs`、`.github/workflows/transcribe.yml`、`.github/workflows/tests.yml` 与 `tests/regression.rs` 中的出口探测错误链隐藏、探测源单一、切出口未等待、重试缺 `tailscale ping` 保活及诊断信息不足问题。
 - [1798733099] SSH 登录 `192.168.1.245`（`armbian`）核查 12-28 日志与系统网络状态：确认节点本身在线、外网通、`ip_forward=1`、`ts-forward`/`ts-postrouting` 规则正常；但抓到 `tailscaled` 持续打印 `Drop: TCP{runner -> 100.124.220.89:43877} 60 no rules matched`（PeerAPI DNS 端口被 Tailscale ACL 静默丢弃），叠加 12-28 当时 Azure `eastus2` 到广州电信直连 UDP 链路抖动导致探测超时。
 - [1798733343] 同步更新 `README.md`、`docs/DESIGN.md` 与 `tasklist.md`，记录 Tailscale DNS 配置建议、多国内探测源、保活与失败诊断改动，并完成 `scripts/check-deployment.mjs` 静态语法检查。
+- [1798734682] 推送 `fix/tailscale-exit-probe` 并创建 PR #13（关联 `Closes #12`），根据 CI 日志修正 `src/network.rs` 与 `tests/regression.rs` 两处 `rustfmt` 折行；远端 `Rust and Docker checks`（push Run `52997928568` 及 PR checks）全部通过，含 `rust`、`webhook`、`docker` 与实测 `armbian` 出口及登录恢复的 `configuration`。
+- [1798734682] 触发 `transcribe.yml` 用原失败链接 `https://v.douyin.com/CPd4SrCkg7M/` 完成远端全链路实测（Run `52998934840`，7 分 27 秒），出口检查、取流转文字与 Telegram 三文件交付全部成功。
 
 ## 没做：
 
@@ -96,4 +98,4 @@
 
 ## 在做：
 
-- [1798733343] 提交并推送 `fix/tailscale-exit-probe`，创建 PR 并运行远端 CI 验证。
+- [1798734682] 提交整理后的 `tasklist.md`，确认 PR #13 检查通过后合并至 `main` 并关闭 Issue #12。
