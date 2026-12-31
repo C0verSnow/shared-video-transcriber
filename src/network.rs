@@ -194,7 +194,9 @@ fn log_exit_diagnostics(expected: &str) {
         .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
         .map(|status| {
             let backend = status["BackendState"].as_str().unwrap_or("unknown");
-            let exit_online = status["ExitNodeStatus"]["Online"].as_bool().unwrap_or(false);
+            let exit_online = status["ExitNodeStatus"]["Online"]
+                .as_bool()
+                .unwrap_or(false);
             let relay = status["Peer"]
                 .as_object()
                 .and_then(|peers| {

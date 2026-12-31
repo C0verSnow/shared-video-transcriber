@@ -412,10 +412,10 @@ fn verifies_mainland_ip_from_ipip_and_cloudflare() {
         r#"{"ret":0,"ip":"183.24.92.161","country":"中国","province":"广东省"}"#
     )
     .unwrap());
-    assert!(!parse_qq_mainland(
-        r#"{"ret":0,"ip":"1.2.3.4","country":"中国","province":"台湾省"}"#
-    )
-    .unwrap());
+    assert!(
+        !parse_qq_mainland(r#"{"ret":0,"ip":"1.2.3.4","country":"中国","province":"台湾省"}"#)
+            .unwrap()
+    );
     assert!(parse_cloudflare_trace_mainland("ip=183.24.92.161\nloc=CN\n").unwrap());
     assert!(!parse_cloudflare_trace_mainland("ip=8.8.8.8\nloc=US\n").unwrap());
     let io_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out");
