@@ -54,7 +54,7 @@
 
 ## 问题14及解决模板：Tailscale 出口 PeerAPI DNS 被 ACL 静默丢弃叠加跨境抖动导致探测全超时且错误链被隐藏
 
-- [1798733343] 遇到的问题：run `52206356113`（job `161439663257`）中 `tailscale ping` 正常且 exit node 在线，但切出口后 3 轮 × 2 个探测源全部卡满 15 秒连接超时；登录 `armbian`（`100.124.220.89`）核查日志证实 Tailnet 开启 MagicDNS 但 ACL 未放行 PeerAPI DNS 端口（`43877`）导致查询被静默 Drop，叠加跨境 UDP 抖动造成超时，同时旧代码只打印 `reqwest` 顶层文案隐藏底层错误链、切完 `--exit-node` 未等路由生效、重试未 `tailscale ping` 保活、国内探测源单一；通用解决步骤：在 Tailscale Admin Console 的 DNS -> Global nameservers 配置国内公共 DNS（如 `223.5.5.5`、`114.114.114.114`）并打开 Override DNS servers；在 `src/network.rs` 展开 `std::error::Error::source()` 完整错误链并增加失败后的脱敏 DNS + `tailscale status` 诊断，补充 B 站与腾讯国内 HTTPS 出口探测源并携带 `User-Agent`，重试前执行 `tailscale ping` 保活，在 `transcribe.yml`/`tests.yml` 与 `scripts/check-deployment.mjs` 切出口后等待 2 秒。
+- [1798735157] 遇到的问题：run `52206356113`（job `161439663257`）与 PR #13 验证中的 job `164105282413` 中，`tailscale ping` 正常且 exit node 在线，但切出口后容器内探测全部超时；登录 `armbian`（`100.124.220.89`）核查日志及新增诊断（`dns=failed (Temporary failure in name resolution)`）双双实证：Tailnet 开启 MagicDNS 但 ACL 未放行 PeerAPI DNS 端口（`43877`），容器沿用宿主机 `100.100.100.100` 发 DNS 查询被静默 Drop，叠加跨境 UDP 抖动造成超时，同时旧代码只打印 `reqwest` 顶层文案隐藏底层错误链、切完 `--exit-node` 未等路由生效、重试未 `tailscale ping` 保活、国内探测源单一；通用解决步骤：在 `transcribe.yml` 与 `tests.yml` 切出口后的 `docker run` 显式加 `--dns 223.5.5.5 --dns 114.114.114.114` 直接走大陆出口解析公网域名（同时建议在 Tailscale Admin Console 的 DNS -> Global nameservers 配置国内公共 DNS 并打开 Override DNS servers）；在 `src/network.rs` 展开 `std::error::Error::source()` 完整错误链并增加失败后的脱敏 DNS + `tailscale status` 诊断，补充 B 站与腾讯国内 HTTPS 出口探测源并携带 `User-Agent`，重试前执行 `tailscale ping` 保活，在 `transcribe.yml`/`tests.yml` 与 `scripts/check-deployment.mjs` 切出口后等待 2 秒。
 
 ## 想做：
 
@@ -89,6 +89,7 @@
 - [1798733343] 同步更新 `README.md`、`docs/DESIGN.md` 与 `tasklist.md`，记录 Tailscale DNS 配置建议、多国内探测源、保活与失败诊断改动，并完成 `scripts/check-deployment.mjs` 静态语法检查。
 - [1798734682] 推送 `fix/tailscale-exit-probe` 并创建 PR #13（关联 `Closes #12`），根据 CI 日志修正 `src/network.rs` 与 `tests/regression.rs` 两处 `rustfmt` 折行；远端 `Rust and Docker checks`（push Run `52997928568` 及 PR checks）全部通过，含 `rust`、`webhook`、`docker` 与实测 `armbian` 出口及登录恢复的 `configuration`。
 - [1798734682] 触发 `transcribe.yml` 用原失败链接 `https://v.douyin.com/CPd4SrCkg7M/` 完成远端全链路实测（Run `52998934840`，7 分 27 秒），出口检查、取流转文字与 Telegram 三文件交付全部成功。
+- [1798735157] 在 PR #13 复验 job `164105282413` 中，新增出口诊断实锤捕获 `dns=failed (Temporary failure in name resolution)`（容器沿用宿主机 `100.100.100.100` 撞上 `armbian:43877` PeerAPI ACL Drop）；随即在 `transcribe.yml` 与 `tests.yml` 切出口后的 `docker run` 显式增加 `--dns 223.5.5.5 --dns 114.114.114.114`，并将 `src/network.rs` 超时调回 15s/25s，同步更新文档与任务记录。
 
 ## 没做：
 
@@ -98,4 +99,4 @@
 
 ## 在做：
 
-- [1798734682] 提交整理后的 `tasklist.md`，确认 PR #13 检查通过后合并至 `main` 并关闭 Issue #12。
+- [1798735157] 推送 `--dns 223.5.5.5 --dns 114.114.114.114` 彻底修复提交，等待 PR #13 远端 checks 全绿后合并至 `main` 并关闭 Issue #12。
