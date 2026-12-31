@@ -52,9 +52,13 @@
 
 - [1797566424] 遇到的问题：CI `docker` 阶段新增的 `browser-check` 校验出 Debian `bookworm-slim` 下即使传入 `--lang=zh-CN`，`navigator.language` 仍回退为 `en-US`；同时 `FiloSottile/age` `v1.4.0` 的 `age-keygen` 默认生成后量子混合密钥（`AGE-SECRET-KEY-PQ-1...`），导致单测筛选经典 X25519 密钥前缀失败；通用解决步骤：`Dockerfile` 补装 `chromium-l10n` 与 `locales` 并生成 `zh_CN.UTF-8`、设 `LANG=zh_CN.UTF-8` / `LANGUAGE=zh_CN:zh`，`src/browser.rs` 同步透传中文环境变量；调用 `age-keygen` 生成经典 X25519 密钥时显式传 `-pq=false`。
 
+## 问题14及解决模板：Tailscale 出口 PeerAPI DNS 被 ACL 静默丢弃叠加跨境抖动导致探测全超时且错误链被隐藏
+
+- [1798735157] 遇到的问题：run `52206356113`（job `161439663257`）与 PR #13 验证中的 job `164105282413` 中，`tailscale ping` 正常且 exit node 在线，但切出口后容器内探测全部超时；登录 `armbian`（`100.124.220.89`）核查日志及新增诊断（`dns=failed (Temporary failure in name resolution)`）双双实证：Tailnet 开启 MagicDNS 但 ACL 未放行 PeerAPI DNS 端口（`43877`），容器沿用宿主机 `100.100.100.100` 发 DNS 查询被静默 Drop，叠加跨境 UDP 抖动造成超时，同时旧代码只打印 `reqwest` 顶层文案隐藏底层错误链、切完 `--exit-node` 未等路由生效、重试未 `tailscale ping` 保活、国内探测源单一；通用解决步骤：在 `transcribe.yml` 与 `tests.yml` 切出口后的 `docker run` 显式加 `--dns 223.5.5.5 --dns 114.114.114.114` 直接走大陆出口解析公网域名（同时建议在 Tailscale Admin Console 的 DNS -> Global nameservers 配置国内公共 DNS 并打开 Override DNS servers）；在 `src/network.rs` 展开 `std::error::Error::source()` 完整错误链并增加失败后的脱敏 DNS + `tailscale status` 诊断，补充 B 站与腾讯国内 HTTPS 出口探测源并携带 `User-Agent`，重试前执行 `tailscale ping` 保活，在 `transcribe.yml`/`tests.yml` 与 `scripts/check-deployment.mjs` 切出口后等待 2 秒。
+
 ## 想做：
 
-- [1797566424] 等待最终提交的 `Rust and Docker checks` 全绿后合并 PR #11 至 `main`，确认 Issue #10 自动关闭。
+- [1798734682] 等待最终整理提交的 `Rust and Docker checks` 全绿后合并 PR #13 至 `main`，确认 Issue #12 自动关闭。
 
 ## 做完：
 
@@ -80,6 +84,12 @@
 - [1797566424] 修正 CI 检出的 `rustfmt` 折行、`webhook.test.js` 畸形 URL 用例、`Dockerfile` 中文 locale（`chromium-l10n` + `zh_CN.UTF-8`）及 `age-keygen -pq=false` 问题；本机 `http://127.0.0.1:3000` 启动多架构 `linuxserver/chromium` 引导主人完成抖音扫码与安全验证，现场定位并修复隐藏 `nocaptcha-container`（`rmc-nocaptcha`）误判验证码的真实缺陷，自动通过 `--verify-url https://v.douyin.com/5rrrLdlaP2Q/` 复检、优雅停容器（`ExitCode=0`）并加密上传新档案 `profiles/douyin/07c04d27-0c13-4a8c-9cd3-772f3d6a6569.tar.gz.age`（348 个文件，12.9 MB）至私有 R2、更新 `latest.json` 并清理本机明文。
 - [1797566424] 远端 `Rust and Docker checks`（push Run `50217805127` 与 PR Run `50217811076`）全绿：`rust`（含 Node `age` -> Rust `decrypt_archive` 互操作测试与 Python-free 检查）、`webhook`（含 `tests/docker-login.test.mjs`）、`docker`（含 `Asia/Shanghai` + `zh-CN` + `webdriver=false` 检查、预构建 `linuxserver/chromium` GUI+CDP 探针、Whisper 与 OCR）及 `configuration`（实测新 R2 档案在全新 Ubuntu Runner 解密恢复并通过 Tailscale `armbian` 大陆出口完成抖音真实登录校验，`Chrome/156.0.8078.149` 无版本回退告警）全部通过。
 - [1797566424] 用 Issue #10 原失败链接 `https://v.douyin.com/5rrrLdlaP2Q/` 触发 `transcribe.yml` 远端全链路实测（Run `50218693011`）：5.2 秒通过新增 `iesdouyin.com/share/video/<aweme_id>/` 移动端轻量 SSR 通道解析出视频地址（0 验证码、0 桌面慢加载）、下载音视频、完成 Whisper 转文字并成功交付 TXT/SRT/JSON 至 Telegram。
+- [1798687880] 排查失败运行 `52206356113`（job `161439663257`），切出分支 `fix/tailscale-exit-probe`，修复 `src/network.rs`、`scripts/check-deployment.mjs`、`.github/workflows/transcribe.yml`、`.github/workflows/tests.yml` 与 `tests/regression.rs` 中的出口探测错误链隐藏、探测源单一、切出口未等待、重试缺 `tailscale ping` 保活及诊断信息不足问题。
+- [1798733099] SSH 登录 `192.168.1.245`（`armbian`）核查 12-28 日志与系统网络状态：确认节点本身在线、外网通、`ip_forward=1`、`ts-forward`/`ts-postrouting` 规则正常；但抓到 `tailscaled` 持续打印 `Drop: TCP{runner -> 100.124.220.89:43877} 60 no rules matched`（PeerAPI DNS 端口被 Tailscale ACL 静默丢弃），叠加 12-28 当时 Azure `eastus2` 到广州电信直连 UDP 链路抖动导致探测超时。
+- [1798733343] 同步更新 `README.md`、`docs/DESIGN.md` 与 `tasklist.md`，记录 Tailscale DNS 配置建议、多国内探测源、保活与失败诊断改动，并完成 `scripts/check-deployment.mjs` 静态语法检查。
+- [1798734682] 推送 `fix/tailscale-exit-probe` 并创建 PR #13（关联 `Closes #12`），根据 CI 日志修正 `src/network.rs` 与 `tests/regression.rs` 两处 `rustfmt` 折行；远端 `Rust and Docker checks`（push Run `52997928568` 及 PR checks）全部通过，含 `rust`、`webhook`、`docker` 与实测 `armbian` 出口及登录恢复的 `configuration`。
+- [1798734682] 触发 `transcribe.yml` 用原失败链接 `https://v.douyin.com/CPd4SrCkg7M/` 完成远端全链路实测（Run `52998934840`，7 分 27 秒），出口检查、取流转文字与 Telegram 三文件交付全部成功。
+- [1798735157] 在 PR #13 复验 job `164105282413` 中，新增出口诊断实锤捕获 `dns=failed (Temporary failure in name resolution)`（容器沿用宿主机 `100.100.100.100` 撞上 `armbian:43877` PeerAPI ACL Drop）；随即在 `transcribe.yml` 与 `tests.yml` 切出口后的 `docker run` 显式增加 `--dns 223.5.5.5 --dns 114.114.114.114`，并将 `src/network.rs` 超时调回 15s/25s，同步更新文档与任务记录。
 
 ## 没做：
 
@@ -89,4 +99,4 @@
 
 ## 在做：
 
-- [1797566424] 按仓库约定第 n-1 步提交整理后的 `tasklist.md`，第 n 步补充 `tests/docker-login.test.mjs` 对隐藏 `nocaptcha` iframe 排除规则的回归断言，确认最终 CI 全绿后合并 PR #11 并关闭 Issue #10。
+- [1798735157] 推送 `--dns 223.5.5.5 --dns 114.114.114.114` 彻底修复提交，等待 PR #13 远端 checks 全绿后合并至 `main` 并关闭 Issue #12。

@@ -32,6 +32,10 @@ function curlGet(url, extraHeaders = []) {
   return res.stdout;
 }
 
+function isMainlandRegion(country, region = '') {
+  return country === '中国' && !['香港', '澳门', '台湾'].some(excluded => region.includes(excluded));
+}
+
 async function checkMainlandExit() {
   const probes = [
     {
@@ -43,7 +47,29 @@ async function checkMainlandExit() {
           throw Error('ipip 出口检查响应异常');
         }
         const [country, region] = payload.data.location;
-        return country === '中国' && !['香港', '澳门', '台湾'].includes(region);
+        return isMainlandRegion(country, region);
+      },
+    },
+    {
+      name: 'bilibili',
+      url: 'https://api.live.bilibili.com/xlive/web-room/v1/index/getIpInfo',
+      isMainland: text => {
+        const payload = JSON.parse(text);
+        if (payload?.code !== 0 || !payload?.data?.addr) {
+          throw Error('bilibili 出口检查响应异常');
+        }
+        return isMainlandRegion(payload.data.country, payload.data.province || '');
+      },
+    },
+    {
+      name: 'qq',
+      url: 'https://r.inews.qq.com/api/ip2city',
+      isMainland: text => {
+        const payload = JSON.parse(text);
+        if (payload?.ret !== 0 || !payload?.ip) {
+          throw Error('qq 出口检查响应异常');
+        }
+        return isMainlandRegion(payload.country, payload.province || '');
       },
     },
     {
@@ -57,7 +83,7 @@ async function checkMainlandExit() {
     for (const probe of probes) {
       let ok;
       try {
-        ok = probe.isMainland(curlGet(probe.url));
+        ok = probe.isMainland(curlGet(probe.url, [`User-Agent: ${PROBE_UA}`]));
       } catch (error) {
         console.error(`${probe.name} 探测异常：${error.message}`);
         lastError = error;
